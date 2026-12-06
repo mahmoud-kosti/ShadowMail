@@ -30,7 +30,6 @@ async def is_subscribed(user_id: int) -> bool:
     if not CHANNEL_ID:
         return True
     try:
-        # استخدمنا CHANNEL_ID هنا
         member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
         return member.status in ["creator", "administrator", "member"]
     except Exception as e:
@@ -50,7 +49,7 @@ async def start_command(message: types.Message):
     )
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📢 انضم إلى القناة", url="https://t.me/ShadowMail_Channel")], # غير الرابط لو مختلف
+        [InlineKeyboardButton(text="📢 انضم إلى القناة", url="https://t.me/ShadowMail_Channel")],
         [InlineKeyboardButton(text="✅ تحقق من الاشتراك", callback_data="check_sub")]
     ])
     await message.answer(welcome_text, reply_markup=keyboard)
@@ -171,6 +170,14 @@ async def check_inbox_callback(callback: types.CallbackQuery):
 async def handle_ping(request):
     return web.Response(text="Shadow Mail Bot is Running!")
 
+async def on_startup(bot: Bot):
+    if not RENDER_EXTERNAL_URL:
+        logging.error("RENDER_EXTERNAL_URL is missing!")
+        return
+    webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
+    await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
+    logging.info(f"Webhook set to: {webhook_url}")
+
 def main():
     logging.basicConfig(level=logging.INFO)
     app = web.Application()
@@ -178,13 +185,14 @@ def main():
     # مسار لـ UptimeRobot
     app.router.add_get("/", handle_ping)
     
+    # تسجيل الـ Webhook عند بدء التشغيل
+    dp.startup.register(on_startup)
+    
     # إعداد الـ Webhook بشكل صحيح
     webhook_path = "/webhook"
     webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
     webhook_requests_handler.register(app, path=webhook_path)
-    
-    # هذه الدالة تقوم بتسجيل الـ Webhook تلقائياً عند بدء التشغيل
-    setup_application(app, dp, bot=bot, webhook_path=webhook_path, base_url=RENDER_EXTERNAL_URL)
+    setup_application(app, dp, bot=bot)
     
     port = int(os.getenv("PORT", 8080))
     web.run_app(app, host="0.0.0.0", port=port)
