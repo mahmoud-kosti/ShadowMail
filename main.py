@@ -57,6 +57,9 @@ MAX_CHANNEL_STRIKES = 2  # عدد المحاولات بدون اشتراك قب�
 MAX_ACTIVE_EMAILS_PER_USER = 3  # حد أقصى للبريدات النشطة لكل مستخدم
 AUTO_BACKUP_INTERVAL_SECONDS = 7200  # إرسال نسخة احتياطية للأدمن كل ساعتين
 
+MAX_UNBAN_REQUESTS = 2  # الحد الأقصى لطلبات إلغاء الحظر لكل مستخدم
+UNBAN_REQUEST_COOLDOWN_SECONDS = 1800  # عداد زمني 30 دقيقة بين الطلبات أو مدة انتظار الطلب
+
 if RENDER_EXTERNAL_URL and RENDER_EXTERNAL_URL.endswith("/"):
     RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
 
@@ -137,6 +140,17 @@ def init_db() -> None:
         )
         cur.execute(
             """
+            CREATE TABLE IF NOT EXISTS unban_requests (
+                user_id INTEGER PRIMARY KEY,
+                requests_used INTEGER NOT NULL DEFAULT 0,
+                last_request_at REAL NOT NULL DEFAULT 0,
+                cooldown_until REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'none'
+            )
+            """
+        )
+        cur.execute(
+            """
             CREATE TABLE IF NOT EXISTS bot_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -175,17 +189,30 @@ def export_backup_payload() -> dict:
         banned = [
             int(r[0]) for r in conn.execute("SELECT user_id FROM banned_users").fetchall()
         ]
+        unban_reqs = [
+            {
+                "user_id": int(r[0]),
+                "requests_used": int(r[1]),
+                "last_request_at": float(r[2]),
+                "cooldown_until": float(r[3]),
+                "status": str(r[4]),
+            }
+            for r in conn.execute(
+                "SELECT user_id, requests_used, last_request_at, cooldown_until, status FROM unban_requests"
+            ).fetchall()
+        ]
         settings = {
             str(r[0]): str(r[1])
             for r in conn.execute("SELECT key, value FROM bot_settings").fetchall()
         }
         return {
             "app": "Shadow Mail",
-            "version": 1,
+            "version": 2,
             "exported_at": time.time(),
             "users": users,
             "emails": emails,
             "banned_users": banned,
+            "unban_requests": unban_reqs,
             "settings": settings,
         }
     finally:
@@ -199,9 +226,10 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
     users = payload.get("users")
     emails = payload.get("emails")
     banned = payload.get("banned_users")
+    unban_reqs = payload.get("unban_requests") or []
     settings = payload.get("settings")
 
-    if not all(isinstance(x, list) for x in (users, emails, banned)) or not isinstance(settings, dict):
+    if not all(isinstance(x, list) for x in (users, emails, banned, unban_reqs)) or not isinstance(settings, dict):
         return False, "بنية البيانات داخل ملف النسخة الاحتياطية غير صالحة."
 
     for em in list(auto_inbox_tasks.keys()):
@@ -213,6 +241,7 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
         conn.execute("DELETE FROM users")
         conn.execute("DELETE FROM emails")
         conn.execute("DELETE FROM banned_users")
+        conn.execute("DELETE FROM unban_requests")
         conn.execute("DELETE FROM bot_settings")
 
         for u in users:
@@ -243,6 +272,22 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
 
         for b_uid in banned:
             conn.execute("INSERT INTO banned_users (user_id) VALUES (?)", (int(b_uid),))
+
+        for req_row in unban_reqs:
+            if isinstance(req_row, dict) and "user_id" in req_row:
+                conn.execute(
+                    """
+                    INSERT INTO unban_requests (user_id, requests_used, last_request_at, cooldown_until, status)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        int(req_row["user_id"]),
+                        int(req_row.get("requests_used", 0)),
+                        float(req_row.get("last_request_at", 0.0)),
+                        float(req_row.get("cooldown_until", 0.0)),
+                        str(req_row.get("status", "none")),
+                    ),
+                )
 
         for k, v in settings.items():
             conn.execute(
@@ -340,6 +385,10 @@ def unban_user_db(user_id: int) -> None:
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("DELETE FROM banned_users WHERE user_id = ?", (user_id,))
+        conn.execute(
+            "UPDATE unban_requests SET status = 'approved', cooldown_until = 0 WHERE user_id = ?",
+            (user_id,),
+        )
         conn.commit()
     finally:
         conn.close()
@@ -350,6 +399,79 @@ def get_banned_users() -> list[int]:
     try:
         rows = conn.execute("SELECT user_id FROM banned_users").fetchall()
         return [int(r[0]) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_unban_request_state(user_id: int) -> dict:
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT requests_used, last_request_at, cooldown_until, status FROM unban_requests WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        if not row:
+            return {
+                "requests_used": 0,
+                "last_request_at": 0.0,
+                "cooldown_until": 0.0,
+                "status": "none",
+            }
+        return {
+            "requests_used": int(row[0]),
+            "last_request_at": float(row[1]),
+            "cooldown_until": float(row[2]),
+            "status": str(row[3]),
+        }
+    finally:
+        conn.close()
+
+
+def record_unban_request(user_id: int) -> dict:
+    init_db()
+    now = time.time()
+    current = get_unban_request_state(user_id)
+    new_used = current["requests_used"] + 1
+    cooldown_until = now + UNBAN_REQUEST_COOLDOWN_SECONDS
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            """
+            INSERT INTO unban_requests (user_id, requests_used, last_request_at, cooldown_until, status)
+            VALUES (?, ?, ?, ?, 'pending')
+            ON CONFLICT(user_id) DO UPDATE SET
+                requests_used = excluded.requests_used,
+                last_request_at = excluded.last_request_at,
+                cooldown_until = excluded.cooldown_until,
+                status = 'pending'
+            """,
+            (user_id, new_used, now, cooldown_until),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return {
+        "requests_used": new_used,
+        "last_request_at": now,
+        "cooldown_until": cooldown_until,
+        "status": "pending",
+    }
+
+
+def set_unban_request_status(user_id: int, status: str) -> None:
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            """
+            INSERT INTO unban_requests (user_id, requests_used, last_request_at, cooldown_until, status)
+            VALUES (?, 0, 0, 0, ?)
+            ON CONFLICT(user_id) DO UPDATE SET status = excluded.status
+            """,
+            (user_id, status),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -772,6 +894,34 @@ def join_channel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def banned_user_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    req_state = get_unban_request_state(user_id)
+    used = req_state["requests_used"]
+    rem_cooldown = remaining_seconds(req_state["cooldown_until"])
+    if used < MAX_UNBAN_REQUESTS and rem_cooldown <= 0:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📩 طلب إلغاء الحظر", callback_data="request_unban")]
+            ]
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⏱️ تحديث عداد الطلب", callback_data="check_unban_status")]
+        ]
+    )
+
+
+def admin_unban_request_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ موافقة وفك الحظر", callback_data=f"approve_unban:{user_id}"),
+                InlineKeyboardButton(text="❌ رفض الطلب", callback_data=f"reject_unban:{user_id}"),
+            ]
+        ]
+    )
+
+
 def bot_reopened_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -934,6 +1084,29 @@ def build_reopened_message() -> str:
     )
 
 
+def build_banned_user_message(user_id: int) -> str:
+    req_state = get_unban_request_state(user_id)
+    used = req_state["requests_used"]
+    remaining_reqs = max(0, MAX_UNBAN_REQUESTS - used)
+    rem_cooldown = remaining_seconds(req_state["cooldown_until"])
+    status = req_state["status"]
+
+    if status == "pending" and rem_cooldown > 0:
+        status_line = f"⏳ <b>حالة الطلب:</b> قيد المراجعة — ⏱️ <b>عداد الوقت:</b> <code>{format_countdown(req_state['cooldown_until'])}</code>"
+    elif rem_cooldown > 0:
+        status_line = f"⏱️ <b>عداد الانتظار للطلب القادم:</b> <code>{format_countdown(req_state['cooldown_until'])}</code>"
+    else:
+        status_line = "✅ <b>إمكانية التقديم:</b> متاح تقديم طلب الآن"
+
+    return (
+        "🚫 <b>تم حظرك من استخدام البوت</b>\n"
+        "────────────────────────\n"
+        "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك.\n\n"
+        f"📌 <b>الحد الأقصى للطلبات:</b> <b>{used}/{MAX_UNBAN_REQUESTS}</b> (المتبقي: <b>{remaining_reqs}</b>)\n"
+        f"{status_line}"
+    )
+
+
 def build_unbanned_user_message() -> str:
     return (
         "✅ <b>تم فك الحظر عن حسابك في بوت Shadow Mail</b>\n"
@@ -974,17 +1147,15 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
         return True
 
     if is_user_banned(user_id):
-        ban_text = (
-            "🚫 <b>تم حظرك من استخدام البوت</b>\n"
-            "────────────────────────\n"
-            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك."
-        )
+        ban_text = build_banned_user_message(user_id)
+        ban_kb = banned_user_keyboard(user_id)
         if isinstance(event, types.CallbackQuery):
             await event.answer("🚫 حسابك محظور من البوت.", show_alert=True)
             if event.message:
-                await event.message.edit_text(ban_text)
+                stop_live_timer(event.message.chat.id, event.message.message_id)
+                await event.message.edit_text(ban_text, reply_markup=ban_kb)
         else:
-            await event.answer(ban_text)
+            await event.answer(ban_text, reply_markup=ban_kb)
         return False
 
     if not is_bot_open():
@@ -1010,14 +1181,17 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
         final_ban = (
             "🚫 <b>تم حظرك من البوت تلقائياً</b>\n"
             "────────────────────────\n"
-            "لأنك غادرت القناة وكررت المحاولة دون اشتراك رغم التنبيه."
+            "لأنك غادرت القناة وكررت المحاولة دون اشتراك رغم التنبيه.\n\n"
+            f"📌 <b>الحد الأقصى للطلبات:</b> <b>{get_unban_request_state(user_id)['requests_used']}/{MAX_UNBAN_REQUESTS}</b>"
         )
+        final_kb = banned_user_keyboard(user_id)
         if isinstance(event, types.CallbackQuery):
             await event.answer("🚫 تم حظرك لعدم الاشتراك في القناة.", show_alert=True)
             if event.message:
-                await event.message.edit_text(final_ban)
+                stop_live_timer(event.message.chat.id, event.message.message_id)
+                await event.message.edit_text(final_ban, reply_markup=final_kb)
         else:
-            await event.answer(final_ban)
+            await event.answer(final_ban, reply_markup=final_kb)
         return False
 
     gate_text = build_not_joined_message(user_id, is_reentry_after_leave=had_history)
@@ -1029,6 +1203,154 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
     else:
         await event.answer(gate_text, reply_markup=join_channel_keyboard())
     return False
+
+
+# --- معالجة طلب إلغاء الحظر وعداد الوقت والحد الأقصى ---
+@dp.callback_query(F.data == "request_unban")
+async def cb_request_unban(callback: types.CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    user = callback.from_user
+    uid = user.id
+
+    if not is_user_banned(uid):
+        await callback.answer("✅ حسابك غير محظور بالفعل.", show_alert=True)
+        return
+
+    state_data = get_unban_request_state(uid)
+    used = state_data["requests_used"]
+    rem_cooldown = remaining_seconds(state_data["cooldown_until"])
+
+    if used >= MAX_UNBAN_REQUESTS:
+        await callback.answer(
+            f"⛔ لقد استنفدت الحد الأقصى ({MAX_UNBAN_REQUESTS}/{MAX_UNBAN_REQUESTS}) لطلبات إلغاء الحظر.",
+            show_alert=True,
+        )
+        if callback.message:
+            await callback.message.edit_text(
+                build_banned_user_message(uid), reply_markup=banned_user_keyboard(uid)
+            )
+        return
+
+    if rem_cooldown > 0:
+        await callback.answer(
+            f"⏱️ يرجى الانتظار ({format_countdown(state_data['cooldown_until'])}) قبل إرسال طلب جديد.",
+            show_alert=True,
+        )
+        if callback.message:
+            await callback.message.edit_text(
+                build_banned_user_message(uid), reply_markup=banned_user_keyboard(uid)
+            )
+        return
+
+    updated_state = record_unban_request(uid)
+    await callback.answer(
+        f"✅ تم إرسال طلبك ({updated_state['requests_used']}/{MAX_UNBAN_REQUESTS}) إلى الإدارة.",
+        show_alert=True,
+    )
+    if callback.message:
+        await callback.message.edit_text(
+            build_banned_user_message(uid), reply_markup=banned_user_keyboard(uid)
+        )
+
+    full_name = user.full_name or "مستخدم"
+    username_str = f"@{user.username}" if user.username else "لا يوجد"
+    admin_msg = (
+        "📩 <b>طلب إلغاء حظر جديد — Shadow Mail</b>\n"
+        "────────────────────────\n"
+        f"• <b>الاسم:</b> {full_name}\n"
+        f"• <b>المعرف (ID):</b> <code>{uid}</code>\n"
+        f"• <b>اليوزر:</b> {username_str}\n"
+        f"• <b>عدد الطلبات المستخدمة:</b> <b>{updated_state['requests_used']}/{MAX_UNBAN_REQUESTS}</b>\n"
+        f"• <b>عداد الوقت:</b> <code>{format_countdown(updated_state['cooldown_until'])}</code>"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=admin_msg,
+                reply_markup=admin_unban_request_keyboard(uid),
+            )
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data == "check_unban_status")
+async def cb_check_unban_status(callback: types.CallbackQuery) -> None:
+    if not callback.from_user:
+        return
+    uid = callback.from_user.id
+    if not is_user_banned(uid):
+        await callback.answer("✅ تم فك الحظر عن حسابك! اضغط /start.", show_alert=True)
+        return
+
+    state_data = get_unban_request_state(uid)
+    rem_cooldown = remaining_seconds(state_data["cooldown_until"])
+    if state_data["requests_used"] < MAX_UNBAN_REQUESTS and rem_cooldown <= 0:
+        await callback.answer("✅ يمكنك الآن إرسال طلب إلغاء الحظر.", show_alert=False)
+    else:
+        await callback.answer(
+            f"⏱️ العداد: {format_countdown(state_data['cooldown_until'])} | الطلبات: {state_data['requests_used']}/{MAX_UNBAN_REQUESTS}",
+            show_alert=False,
+        )
+    if callback.message:
+        try:
+            await callback.message.edit_text(
+                build_banned_user_message(uid), reply_markup=banned_user_keyboard(uid)
+            )
+        except Exception:
+            pass
+
+
+@dp.callback_query(F.data.startswith("approve_unban:"))
+async def cb_approve_unban(callback: types.CallbackQuery) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 1)[1])
+    unban_user_db(uid)
+    channel_strikes.pop(uid, None)
+
+    notified = False
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=build_unbanned_user_message(),
+            reply_markup=bot_reopened_keyboard(),
+        )
+        notified = True
+    except Exception as e:
+        logging.warning(f"Approve unban notify failed for {uid}: {e}")
+
+    await callback.answer("✅ تمت الموافقة وفك الحظر.", show_alert=True)
+    if callback.message:
+        suffix = (
+            "\n\n✅ <b>تم فك الحظر وإرسال رسالة التنبيه مع زر <code>/start</code> للمستخدم.</b>"
+            if notified
+            else "\n\n✅ <b>تم فك الحظر (تعذر إرسال الرسالة الخاصة للمستخدم).</b>"
+        )
+        await callback.message.edit_text((callback.message.text or "") + suffix)
+
+
+@dp.callback_query(F.data.startswith("reject_unban:"))
+async def cb_reject_unban(callback: types.CallbackQuery) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+    uid = int(callback.data.split(":", 1)[1])
+    set_unban_request_status(uid, "rejected")
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=build_banned_user_message(uid),
+            reply_markup=banned_user_keyboard(uid),
+        )
+    except Exception:
+        pass
+    await callback.answer("❌ تم رفض طلب إلغاء الحظر.", show_alert=True)
+    if callback.message:
+        await callback.message.edit_text((callback.message.text or "") + "\n\n❌ <b>تم رفض طلب إلغاء الحظر.</b>")
 
 
 # --- التحديث الحي للعداد ---
@@ -1253,15 +1575,12 @@ async def render_start_screen(
         return
 
     if is_user_banned(user.id):
-        ban_text = (
-            "🚫 <b>تم حظرك من استخدام البوت</b>\n"
-            "────────────────────────\n"
-            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك."
-        )
+        ban_text = build_banned_user_message(user.id)
+        ban_kb = banned_user_keyboard(user.id)
         if isinstance(reply_target, types.CallbackQuery) and reply_target.message:
-            await reply_target.message.edit_text(ban_text)
+            await reply_target.message.edit_text(ban_text, reply_markup=ban_kb)
         elif isinstance(reply_target, types.Message):
-            await reply_target.answer(ban_text, reply_markup=ReplyKeyboardRemove())
+            await reply_target.answer(ban_text, reply_markup=ban_kb)
         return
 
     if not is_bot_open():
