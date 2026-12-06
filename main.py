@@ -1,6 +1,8 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 from html import unescape
+import io
+import json
 import logging
 import os
 import random
@@ -19,6 +21,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
+    BufferedInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     KeyboardButton,
@@ -33,6 +36,7 @@ RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
 CHANNEL_ID = os.getenv("CHANNEL_ID")
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/ShadowMail_Channel")
 DB_PATH = os.getenv("DB_PATH", "shadow_mail.db")
+UPTIMEROBOT_API_KEY = os.getenv("UPTIMEROBOT_API_KEY", "").strip()
 
 try:
     TIMEZONE_OFFSET_HOURS = float(os.getenv("TIMEZONE_OFFSET", "2.0"))
@@ -116,6 +120,122 @@ def init_db() -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+def export_backup_payload() -> dict:
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        users = [
+            {"user_id": int(r[0]), "active_email": r[1]}
+            for r in conn.execute("SELECT user_id, active_email FROM users").fetchall()
+        ]
+        emails = [
+            {
+                "email": r[0],
+                "owner_id": int(r[1]),
+                "password": r[2],
+                "token": r[3],
+                "created_at": float(r[4]),
+                "expires_at": float(r[5]),
+            }
+            for r in conn.execute(
+                "SELECT email, owner_id, password, token, created_at, expires_at FROM emails"
+            ).fetchall()
+        ]
+        banned = [
+            int(r[0]) for r in conn.execute("SELECT user_id FROM banned_users").fetchall()
+        ]
+        settings = {
+            str(r[0]): str(r[1])
+            for r in conn.execute("SELECT key, value FROM bot_settings").fetchall()
+        }
+        return {
+            "app": "Shadow Mail",
+            "version": 1,
+            "exported_at": time.time(),
+            "users": users,
+            "emails": emails,
+            "banned_users": banned,
+            "settings": settings,
+        }
+    finally:
+        conn.close()
+
+
+def import_backup_payload(payload: dict) -> tuple[bool, str]:
+    if not isinstance(payload, dict) or payload.get("app") != "Shadow Mail":
+        return False, "ملف النسخة الاحتياطية غير مطابق لبوت Shadow Mail."
+
+    users = payload.get("users")
+    emails = payload.get("emails")
+    banned = payload.get("banned_users")
+    settings = payload.get("settings")
+
+    if not all(isinstance(x, list) for x in (users, emails, banned)) or not isinstance(settings, dict):
+        return False, "بنية البيانات داخل ملف النسخة الاحتياطية غير صالحة."
+
+    # إيقاف المراقبات الحالية قبل الاستبدال
+    for em in list(auto_inbox_tasks.keys()):
+        stop_auto_inbox_watcher(em)
+
+    init_db()
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("DELETE FROM users")
+        conn.execute("DELETE FROM emails")
+        conn.execute("DELETE FROM banned_users")
+        conn.execute("DELETE FROM bot_settings")
+
+        for u in users:
+            if isinstance(u, dict) and "user_id" in u:
+                conn.execute(
+                    "INSERT INTO users (user_id, active_email) VALUES (?, ?)",
+                    (int(u["user_id"]), u.get("active_email")),
+                )
+
+        for em_row in emails:
+            if isinstance(em_row, dict) and all(
+                k in em_row for k in ("email", "owner_id", "password", "token", "created_at", "expires_at")
+            ):
+                conn.execute(
+                    """
+                    INSERT INTO emails (email, owner_id, password, token, created_at, expires_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(em_row["email"]),
+                        int(em_row["owner_id"]),
+                        str(em_row["password"]),
+                        str(em_row["token"]),
+                        float(em_row["created_at"]),
+                        float(em_row["expires_at"]),
+                    ),
+                )
+
+        for b_uid in banned:
+            conn.execute("INSERT INTO banned_users (user_id) VALUES (?)", (int(b_uid),))
+
+        for k, v in settings.items():
+            conn.execute(
+                "INSERT INTO bot_settings (key, value) VALUES (?, ?)",
+                (str(k), str(v)),
+            )
+
+        conn.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('store_open', '1')")
+        conn.commit()
+    except Exception as e:
+        conn.rollback()
+        logging.error(f"Backup restore error: {e}")
+        return False, "حدث خطأ أثناء استعادة البيانات إلى قاعدة SQLite."
+    finally:
+        conn.close()
+
+    resume_active_watchers_on_startup()
+    return (
+        True,
+        f"تمت الاستعادة بنجاح: <b>{len(users)}</b> مستخدم، <b>{len(emails)}</b> بريد، <b>{len(banned)}</b> محظور.",
+    )
 
 
 def is_store_open() -> bool:
@@ -452,6 +572,7 @@ class AdminStates(StatesGroup):
     waiting_for_dm_target = State()
     waiting_for_dm_text = State()
     waiting_for_unban_id = State()
+    waiting_for_restore_file = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -530,6 +651,60 @@ async def check_mailtm_health() -> str:
                 return f"🟡 استجابة غير معتادة ({resp.status})"
     except Exception:
         return "🔴 غير متاح حالياً"
+
+
+async def fetch_uptimerobot_details(target_host: str = "shadowmail.onrender.com") -> str:
+    if not UPTIMEROBOT_API_KEY:
+        return "• مراقب UptimeRobot: ⚪ غير مفعّل (أضف UPTIMEROBOT_API_KEY)"
+
+    payload = {
+        "api_key": UPTIMEROBOT_API_KEY,
+        "format": "json",
+        "response_times": 1,
+        "all_time_uptime_ratio": 1,
+    }
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.post("https://api.uptimerobot.com/v2/getMonitors", data=payload) as resp:
+                if resp.status != 200:
+                    return f"• مراقب UptimeRobot: 🟡 تعذر الجلب ({resp.status})"
+                data = await resp.json()
+
+        if data.get("stat") != "ok":
+            return "• مراقب UptimeRobot: 🔴 مفتاح API غير صالح أو مقيّد"
+
+        monitors = data.get("monitors") or []
+        if not monitors:
+            return "• مراقب UptimeRobot: ⚪ لا توجد مراقبات مسجلة"
+
+        chosen = next(
+            (m for m in monitors if target_host.lower() in str(m.get("url", "")).lower()),
+            monitors[0],
+        )
+        status_code = int(chosen.get("status", -1))
+        status_map = {
+            0: "⏸️ متوقف مؤقتاً (Paused)",
+            1: "⏳ لم يُفحص بعد",
+            2: "🟢 Up (متصل)",
+            8: "🟠 يبدو متوقفاً (Seems Down)",
+            9: "🔴 Down (متوقف)",
+        }
+        status_label = status_map.get(status_code, f"حالة {status_code}")
+        rt_list = chosen.get("response_times") or []
+        ms_text = f"{rt_list[0]['value']} ms" if rt_list and "value" in rt_list[0] else "غير متاح"
+        ratio_raw = chosen.get("all_time_uptime_ratio")
+        ratio_text = f"{float(ratio_raw):.2f}%" if ratio_raw is not None else "غير متاح"
+        interval_sec = chosen.get("interval")
+        interval_text = f"كل {int(interval_sec) // 60} د" if interval_sec else "افتراضي"
+
+        return (
+            "• <b>مراقب UptimeRobot:</b>\n"
+            f"   ◦ الحالة: <b>{status_label}</b>\n"
+            f"   ◦ الاستجابة: <code>{ms_text}</code> | الجاهزية: <code>{ratio_text}</code>\n"
+            f"   ◦ المزايا: فحص دوري ({interval_text})، مراقبة المراقبات (<code>{len(monitors)}</code>)، تتبع الاستجابة والجاهزية"
+        )
+    except Exception:
+        return "• مراقب UptimeRobot: 🔴 تعذر الاتصال بـ UptimeRobot"
 
 
 # --- قوائم الأزرار ---
@@ -619,9 +794,7 @@ def single_message_keyboard(email: str, msg_id: str) -> InlineKeyboardMarkup:
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    store_btn_text = (
-        "🔴 إغلاق المتجر" if is_store_open() else "🟢 فتح المتجر"
-    )
+    store_btn_text = "🔴 إغلاق المتجر" if is_store_open() else "🟢 فتح المتجر"
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text=store_btn_text, callback_data="admin_toggle_store")],
@@ -629,10 +802,13 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📡 إذاعة للجميع", callback_data="admin_broadcast")],
             [InlineKeyboardButton(text="✉️ رسالة لمستخدم (ID)", callback_data="admin_dm_user")],
             [
+                InlineKeyboardButton(text="💾 نسخ احتياطي", callback_data="admin_backup"),
+                InlineKeyboardButton(text="♻️ استرداد", callback_data="admin_restore"),
+            ],
+            [
                 InlineKeyboardButton(text="🚫 المحظورون وفك الحظر", callback_data="admin_bans"),
                 InlineKeyboardButton(text="📈 الإحصائيات", callback_data="admin_stats"),
             ],
-            [InlineKeyboardButton(text="🙈 إخفاء اللوحة", callback_data="admin_hide_panel")],
         ]
     )
 
@@ -956,7 +1132,7 @@ async def show_main_menu(target: types.Message | types.CallbackQuery, edit: bool
     elif isinstance(target, types.CallbackQuery) and target.message:
         await target.message.answer(text, reply_markup=markup)
     elif isinstance(target, types.Message):
-        await target.answer(text, reply_markup=markup, reply_markup_remove=False)
+        await target.answer(text, reply_markup=markup)
 
 
 # --- /start والتحقق ---
@@ -1033,7 +1209,7 @@ async def cb_back_main(callback: types.CallbackQuery, state: FSMContext) -> None
     if not await enforce_subscription(callback):
         return
     await callback.answer("🏠 القائمة الرئيسية")
-    if is_admin(callback.from_user.id):
+    if callback.from_user and is_admin(callback.from_user.id) and callback.message:
         await send_admin_dashboard(callback.message, edit=True)
         return
     await show_main_menu(callback, edit=True)
@@ -1087,8 +1263,6 @@ async def provision_mailtm_account(user_id: int, custom_username: str | None = N
                     "error": "هذا الاسم نشط ومحجوز حالياً لمستخدم آخر. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
                 }
 
-            # نحاول إنشاء الحساب المطلوب بالاسم المرسل؛ وإذا كان مسجلاً مسبقاً على Mail.tm لأنه استُخدم وحُذف سابقاً، نولّد لاحقة فريدة تلقائياً دون تعطيله
-            tried_addresses: list[str] = [candidate_email]
             for suffix in [""] + [f"{clean_user}{random.randint(10, 9999)}" for _ in range(6)]:
                 addr = f"{clean_user}@{domain}" if suffix == "" else f"{suffix}@{domain}"
                 if is_email_active_now(addr):
@@ -1236,7 +1410,6 @@ async def handle_custom_username(message: types.Message, state: FSMContext) -> N
     res = await provision_mailtm_account(message.from_user.id, custom_username=raw_name)
 
     if not res.get("ok"):
-        # نُبقي الحالة نشطة لكي يرسل الاسم مباشرة فينشئ له البريد فوراً
         await wait_msg.edit_text(
             f"⚠️ <b>{res.get('error', 'أرسل اسماً آخر الآن')}</b>\n"
             "✍️ أرسل الاسم الجديد الآن بدون ضغط أي زر:",
@@ -1655,7 +1828,7 @@ async def cb_refresh_email(callback: types.CallbackQuery) -> None:
         start_live_timer(callback.from_user.id, email, callback.message.chat.id, callback.message.message_id)
 
 
-# --- لوحة تحكم الأدمن عبر زر الكيبورد السفلي ---
+# --- لوحة تحكم الأدمن عبر زر الكيبورد السفلي فقط ---
 def build_admin_dashboard_text() -> str:
     store_badge = "🟢 المتجر مفتوح" if is_store_open() else "🔴 المتجر مغلق"
     return (
@@ -1698,24 +1871,6 @@ async def handle_admin_keyboard_toggle(message: types.Message, state: FSMContext
         await send_admin_dashboard(message, edit=False)
 
 
-@dp.callback_query(F.data == "admin_hide_panel")
-async def cb_admin_hide_panel(callback: types.CallbackQuery, state: FSMContext) -> None:
-    await state.clear()
-    if not callback.from_user or not is_admin(callback.from_user.id):
-        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
-        return
-    await callback.answer("🙈 تم إخفاء اللوحة")
-    if callback.message:
-        stop_live_timer(callback.message.chat.id, callback.message.message_id)
-        await callback.message.edit_text(
-            "🙈 <b>تم إخفاء لوحة تحكم الأدمن</b>\nاضغط زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإظهارها عند الحاجة."
-        )
-        await callback.message.answer(
-            "⌨️ اضغط على زر التحكم السفلي لفتح اللوحة مجدداً:",
-            reply_markup=admin_toggle_keyboard(panel_visible=False),
-        )
-
-
 @dp.callback_query(F.data == "admin_toggle_store")
 async def cb_admin_toggle_store(callback: types.CallbackQuery) -> None:
     if not callback.from_user or not is_admin(callback.from_user.id):
@@ -1746,6 +1901,92 @@ async def cb_admin_toggle_store(callback: types.CallbackQuery) -> None:
         await send_admin_dashboard(callback.message, edit=True)
 
 
+@dp.callback_query(F.data == "admin_backup")
+async def cb_admin_backup(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+
+    await callback.answer("💾 جاري تجهيز ملف النسخة الاحتياطية...")
+    payload = export_backup_payload()
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    stamp = datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET_HOURS))).strftime("%Y%m%d_%H%M%S")
+    doc = BufferedInputFile(raw_bytes, filename=f"shadow_mail_backup_{stamp}.json")
+
+    if callback.message:
+        await callback.message.answer_document(
+            document=doc,
+            caption=(
+                "💾 <b>نسخة احتياطية كاملة — Shadow Mail</b>\n"
+                f"• المستخدمون: <b>{len(payload['users'])}</b>\n"
+                f"• البريدات: <b>{len(payload['emails'])}</b>\n"
+                f"• المحظورون: <b>{len(payload['banned_users'])}</b>"
+            ),
+            reply_markup=admin_panel_keyboard(),
+        )
+
+
+@dp.callback_query(F.data == "admin_restore")
+async def cb_admin_restore(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+
+    await state.set_state(AdminStates.waiting_for_restore_file)
+    await callback.answer("♻️ أرسل ملف النسخة الاحتياطية")
+    if callback.message:
+        await callback.message.edit_text(
+            "♻️ <b>استرداد النسخة الاحتياطية</b>\n\n"
+            "أرسل الآن <b>ملف النسخة الاحتياطية (JSON)</b> الذي تم تصديره مسبقاً لاستعادة جميع البيانات القديمة:",
+            reply_markup=admin_back_keyboard("admin_panel"),
+        )
+
+
+@dp.message(AdminStates.waiting_for_restore_file)
+async def handle_admin_restore_file(message: types.Message, state: FSMContext) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        await state.clear()
+        return
+
+    doc = message.document
+    if not doc:
+        await message.answer(
+            "⚠️ أرسل <b>ملفاً مرفقاً</b> (Document) بصيغة JSON، أو اضغط رجوع للوحة الأدمن.",
+            reply_markup=admin_back_keyboard("admin_panel"),
+        )
+        return
+
+    if doc.file_size and doc.file_size > 5 * 1024 * 1024:
+        await message.answer("⚠️ حجم الملف كبير جداً؛ أرسل ملف نسخة احتياطية صالح.")
+        return
+
+    buf = io.BytesIO()
+    await bot.download(doc, destination=buf)
+    buf.seek(0)
+
+    try:
+        parsed = json.loads(buf.read().decode("utf-8"))
+    except Exception:
+        await message.answer(
+            "⚠️ تعذر قراءة ملف JSON؛ تأكد من إرسال ملف النسخة الاحتياطية الأصلي دون تعديل.",
+            reply_markup=admin_back_keyboard("admin_panel"),
+        )
+        return
+
+    ok, info_msg = import_backup_payload(parsed)
+    await state.clear()
+
+    if not ok:
+        await message.answer(f"❌ <b>فشلت الاستعادة:</b> {info_msg}", reply_markup=admin_panel_keyboard())
+        return
+
+    await message.answer(
+        f"✅ <b>تم استرداد النسخة الاحتياطية بنجاح</b>\n{info_msg}",
+        reply_markup=admin_panel_keyboard(),
+    )
+
+
 @dp.callback_query(F.data == "admin_panel")
 async def cb_admin_panel(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
@@ -1765,10 +2006,12 @@ async def cb_admin_stats(callback: types.CallbackQuery) -> None:
         return
     await callback.answer("📈 جاري فحص الإحصائيات...")
     mailtm_status = await check_mailtm_health()
+    robot_block = await fetch_uptimerobot_details("shadowmail.onrender.com")
     store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
     text = (
         "📈 <b>إحصائيات Shadow Mail</b>\n\n"
         f"• حالة المتجر: <b>{store_status}</b>\n"
+        f"{robot_block}\n"
         f"• المستخدمون المسجلون: <b>{len(get_known_users())}</b>\n"
         f"• البريدات النشطة حالياً: <b>{count_active_emails_db()}</b>\n"
         f"• المحظورون: <b>{len(get_banned_users())}</b>\n"
