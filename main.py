@@ -16,7 +16,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -53,11 +53,9 @@ ADMIN_IDS: set[int] = {
 EMAIL_DURATION_SECONDS = 3600  # ساعة واحدة كاملة (60 دقيقة)
 LOW_TIME_WARNING_SECONDS = 300  # تنبيه عند بقاء 5 دقائق أو أقل
 AUTO_EXPIRY_ALERT_SECONDS = 180  # إشعار تلقائي قبل الانتهاء بـ 3 دقائق
-MAX_CHANNEL_STRIKES = 3  # 3 محاولات بدون اشتراك قبل الحظر
+MAX_CHANNEL_STRIKES = 2  # عدد المحاولات بدون اشتراك قبل الحظر
 MAX_ACTIVE_EMAILS_PER_USER = 3  # حد أقصى للبريدات النشطة لكل مستخدم
 AUTO_BACKUP_INTERVAL_SECONDS = 7200  # إرسال نسخة احتياطية للأدمن كل ساعتين
-MAX_UNBAN_REQUESTS = 2  # الحد الأقصى لطلبات فك الحظر قبل تفعيل المؤقت
-UNBAN_REQUEST_COOLDOWN_SECONDS = 3600  # مدة المؤقت بعد استنفاد حد الطلبات (ساعة)
 
 if RENDER_EXTERNAL_URL and RENDER_EXTERNAL_URL.endswith("/"):
     RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
@@ -76,6 +74,33 @@ expiry_warned_emails: set[str] = set()
 expired_notified_emails: set[str] = set()
 periodic_cleanup_task: asyncio.Task | None = None
 periodic_backup_task: asyncio.Task | None = None
+
+
+def clear_email_memory_state(email: str) -> None:
+    expiry_warned_emails.discard(email)
+    expired_notified_emails.discard(email)
+    prefix = f"{email}:"
+    stale_keys = [k for k in notified_message_ids if k.startswith(prefix)]
+    for k in stale_keys:
+        notified_message_ids.discard(k)
+
+
+async def notify_admins_error(context_title: str, details: str) -> None:
+    logging.error(f"{context_title}: {details}")
+    if not ADMIN_IDS:
+        return
+    clean_details = re.sub(r"<[^>]+>", "", str(details))[:500]
+    msg = (
+        "🚨 <b>تنبيه خطأ إداري — Shadow Mail</b>\n"
+        f"• <b>الموضع:</b> <code>{context_title}</code>\n"
+        f"• <b>التفاصيل:</b> <code>{clean_details}</code>"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_message(chat_id=admin_id, text=msg)
+            await asyncio.sleep(0.05)
+        except Exception:
+            pass
 
 
 # --- قاعدة البيانات SQLite ---
@@ -106,27 +131,10 @@ def init_db() -> None:
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS banned_users (
-                user_id INTEGER PRIMARY KEY,
-                leave_count INTEGER NOT NULL DEFAULT 1,
-                rejoin_count INTEGER NOT NULL DEFAULT 0,
-                unban_req_count INTEGER NOT NULL DEFAULT 0,
-                unban_cooldown_until REAL NOT NULL DEFAULT 0
+                user_id INTEGER PRIMARY KEY
             )
             """
         )
-        # ترقية الجداول القديمة بأمان إذا كانت موجودة مسبقاً
-        existing_cols = {
-            row[1] for row in cur.execute("PRAGMA table_info(banned_users)").fetchall()
-        }
-        if "leave_count" not in existing_cols:
-            cur.execute("ALTER TABLE banned_users ADD COLUMN leave_count INTEGER NOT NULL DEFAULT 1")
-        if "rejoin_count" not in existing_cols:
-            cur.execute("ALTER TABLE banned_users ADD COLUMN rejoin_count INTEGER NOT NULL DEFAULT 0")
-        if "unban_req_count" not in existing_cols:
-            cur.execute("ALTER TABLE banned_users ADD COLUMN unban_req_count INTEGER NOT NULL DEFAULT 0")
-        if "unban_cooldown_until" not in existing_cols:
-            cur.execute("ALTER TABLE banned_users ADD COLUMN unban_cooldown_until REAL NOT NULL DEFAULT 0")
-
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS bot_settings (
@@ -136,7 +144,7 @@ def init_db() -> None:
             """
         )
         cur.execute(
-            "INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('store_open', '1')"
+            "INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('bot_open', '1')"
         )
         conn.commit()
     finally:
@@ -165,19 +173,7 @@ def export_backup_payload() -> dict:
             ).fetchall()
         ]
         banned = [
-            {
-                "user_id": int(r[0]),
-                "leave_count": int(r[1]),
-                "rejoin_count": int(r[2]),
-                "unban_req_count": int(r[3]),
-                "unban_cooldown_until": float(r[4]),
-            }
-            for r in conn.execute(
-                """
-                SELECT user_id, leave_count, rejoin_count, unban_req_count, unban_cooldown_until
-                FROM banned_users
-                """
-            ).fetchall()
+            int(r[0]) for r in conn.execute("SELECT user_id FROM banned_users").fetchall()
         ]
         settings = {
             str(r[0]): str(r[1])
@@ -185,7 +181,7 @@ def export_backup_payload() -> dict:
         }
         return {
             "app": "Shadow Mail",
-            "version": 2,
+            "version": 1,
             "exported_at": time.time(),
             "users": users,
             "emails": emails,
@@ -245,27 +241,8 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
                     ),
                 )
 
-        for b_item in banned:
-            if isinstance(b_item, dict) and "user_id" in b_item:
-                conn.execute(
-                    """
-                    INSERT INTO banned_users
-                    (user_id, leave_count, rejoin_count, unban_req_count, unban_cooldown_until)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (
-                        int(b_item["user_id"]),
-                        int(b_item.get("leave_count", 1)),
-                        int(b_item.get("rejoin_count", 0)),
-                        int(b_item.get("unban_req_count", 0)),
-                        float(b_item.get("unban_cooldown_until", 0.0)),
-                    ),
-                )
-            elif isinstance(b_item, (int, str)) and str(b_item).isdigit():
-                conn.execute(
-                    "INSERT INTO banned_users (user_id) VALUES (?)",
-                    (int(b_item),),
-                )
+        for b_uid in banned:
+            conn.execute("INSERT INTO banned_users (user_id) VALUES (?)", (int(b_uid),))
 
         for k, v in settings.items():
             conn.execute(
@@ -273,7 +250,7 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
                 (str(k), str(v)),
             )
 
-        conn.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('store_open', '1')")
+        conn.execute("INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('bot_open', '1')")
         conn.commit()
     except Exception as e:
         conn.rollback()
@@ -289,11 +266,11 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
     )
 
 
-def is_store_open() -> bool:
+def is_bot_open() -> bool:
     conn = sqlite3.connect(DB_PATH)
     try:
         row = conn.execute(
-            "SELECT value FROM bot_settings WHERE key = 'store_open'"
+            "SELECT value FROM bot_settings WHERE key IN ('bot_open', 'store_open') ORDER BY CASE key WHEN 'bot_open' THEN 1 ELSE 2 END LIMIT 1"
         ).fetchone()
         if not row:
             return True
@@ -302,13 +279,13 @@ def is_store_open() -> bool:
         conn.close()
 
 
-def set_store_open(open_state: bool) -> None:
+def set_bot_open(open_state: bool) -> None:
     val = "1" if open_state else "0"
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(
             """
-            INSERT INTO bot_settings (key, value) VALUES ('store_open', ?)
+            INSERT INTO bot_settings (key, value) VALUES ('bot_open', ?)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             """,
             (val,),
@@ -350,49 +327,10 @@ def is_user_banned(user_id: int) -> bool:
         conn.close()
 
 
-def ban_user_db(user_id: int, leaves: int = MAX_CHANNEL_STRIKES, rejoins: int = 0) -> None:
+def ban_user_db(user_id: int) -> None:
     conn = sqlite3.connect(DB_PATH)
     try:
-        existing = conn.execute(
-            "SELECT leave_count, rejoin_count, unban_req_count, unban_cooldown_until FROM banned_users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        if existing:
-            new_leaves = max(int(existing[0]), int(leaves))
-            new_rejoins = max(int(existing[1]), int(rejoins))
-            conn.execute(
-                """
-                UPDATE banned_users
-                SET leave_count = ?, rejoin_count = ?
-                WHERE user_id = ?
-                """,
-                (new_leaves, new_rejoins, user_id),
-            )
-        else:
-            conn.execute(
-                """
-                INSERT INTO banned_users
-                (user_id, leave_count, rejoin_count, unban_req_count, unban_cooldown_until)
-                VALUES (?, ?, ?, 0, 0)
-                """,
-                (user_id, int(leaves), int(rejoins)),
-            )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def record_ban_rejoin_attempt(user_id: int) -> None:
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        conn.execute(
-            """
-            UPDATE banned_users
-            SET rejoin_count = rejoin_count + 1
-            WHERE user_id = ?
-            """,
-            (user_id,),
-        )
+        conn.execute("INSERT OR IGNORE INTO banned_users (user_id) VALUES (?)", (user_id,))
         conn.commit()
     finally:
         conn.close()
@@ -407,88 +345,11 @@ def unban_user_db(user_id: int) -> None:
         conn.close()
 
 
-def get_banned_users_details() -> list[dict]:
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        rows = conn.execute(
-            """
-            SELECT user_id, leave_count, rejoin_count, unban_req_count, unban_cooldown_until
-            FROM banned_users
-            ORDER BY user_id ASC
-            """
-        ).fetchall()
-        return [
-            {
-                "user_id": int(r[0]),
-                "leave_count": int(r[1]),
-                "rejoin_count": int(r[2]),
-                "unban_req_count": int(r[3]),
-                "unban_cooldown_until": float(r[4]),
-            }
-            for r in rows
-        ]
-    finally:
-        conn.close()
-
-
 def get_banned_users() -> list[int]:
-    return [item["user_id"] for item in get_banned_users_details()]
-
-
-def register_unban_request_db(user_id: int) -> dict:
-    now = time.time()
     conn = sqlite3.connect(DB_PATH)
     try:
-        row = conn.execute(
-            "SELECT unban_req_count, unban_cooldown_until FROM banned_users WHERE user_id = ?",
-            (user_id,),
-        ).fetchone()
-        if not row:
-            return {"allowed": False, "reason": "not_banned"}
-
-        req_count = int(row[0])
-        cooldown_until = float(row[1])
-
-        if cooldown_until > now:
-            rem = int(cooldown_until - now)
-            return {"allowed": False, "reason": "cooldown", "remaining": rem}
-
-        if cooldown_until > 0 and cooldown_until <= now:
-            req_count = 0
-            cooldown_until = 0.0
-
-        req_count += 1
-        if req_count >= MAX_UNBAN_REQUESTS:
-            cooldown_until = now + UNBAN_REQUEST_COOLDOWN_SECONDS
-            conn.execute(
-                """
-                UPDATE banned_users
-                SET unban_req_count = ?, unban_cooldown_until = ?
-                WHERE user_id = ?
-                """,
-                (req_count, cooldown_until, user_id),
-            )
-            conn.commit()
-            return {
-                "allowed": True,
-                "cooldown_started": True,
-                "remaining": UNBAN_REQUEST_COOLDOWN_SECONDS,
-            }
-
-        conn.execute(
-            """
-            UPDATE banned_users
-            SET unban_req_count = ?, unban_cooldown_until = 0
-            WHERE user_id = ?
-            """,
-            (req_count, user_id),
-        )
-        conn.commit()
-        return {
-            "allowed": True,
-            "cooldown_started": False,
-            "left_requests": MAX_UNBAN_REQUESTS - req_count,
-        }
+        rows = conn.execute("SELECT user_id FROM banned_users").fetchall()
+        return [int(r[0]) for r in rows]
     finally:
         conn.close()
 
@@ -503,7 +364,7 @@ def cleanup_expired_emails() -> list[tuple[str, int]]:
         ).fetchall()
         for email, owner_id in expired_rows:
             stop_auto_inbox_watcher(email)
-            expiry_warned_emails.discard(email)
+            clear_email_memory_state(email)
             conn.execute("DELETE FROM emails WHERE email = ?", (email,))
             conn.execute(
                 "UPDATE users SET active_email = NULL WHERE user_id = ? AND active_email = ?",
@@ -558,8 +419,7 @@ def is_email_active_now(email: str) -> bool:
 def save_email_record(
     user_id: int, email: str, password: str, token: str, created_at: float, expires_at: float
 ) -> None:
-    expiry_warned_emails.discard(email)
-    expired_notified_emails.discard(email)
+    clear_email_memory_state(email)
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute(
@@ -574,6 +434,15 @@ def save_email_record(
             (email, user_id, password, token, created_at, expires_at),
         )
         conn.execute("UPDATE users SET active_email = ? WHERE user_id = ?", (email, user_id))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def update_email_token_db(email: str, new_token: str) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute("UPDATE emails SET token = ? WHERE email = ?", (new_token, email))
         conn.commit()
     finally:
         conn.close()
@@ -612,7 +481,7 @@ def get_email_entry_db(email: str, owner_id: int | None = None) -> dict | None:
             row = conn.execute(
                 """
                 SELECT email, owner_id, password, token, created_at, expires_at
-                FROM emails WHERE email = ? AND owner_id = ?
+                FROM emails WHERE LOWER(email) = LOWER(?) AND owner_id = ?
                 """,
                 (email, owner_id),
             ).fetchone()
@@ -620,7 +489,7 @@ def get_email_entry_db(email: str, owner_id: int | None = None) -> dict | None:
             row = conn.execute(
                 """
                 SELECT email, owner_id, password, token, created_at, expires_at
-                FROM emails WHERE email = ?
+                FROM emails WHERE LOWER(email) = LOWER(?)
                 """,
                 (email,),
             ).fetchone()
@@ -703,8 +572,7 @@ def update_email_expiry_db(email: str, owner_id: int, new_expires_at: float) -> 
 
 def delete_email_db(email: str, owner_id: int) -> None:
     stop_auto_inbox_watcher(email)
-    expiry_warned_emails.discard(email)
-    expired_notified_emails.discard(email)
+    clear_email_memory_state(email)
     conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute("DELETE FROM emails WHERE email = ? AND owner_id = ?", (email, owner_id))
@@ -740,6 +608,7 @@ class AdminStates(StatesGroup):
     waiting_for_dm_text = State()
     waiting_for_unban_id = State()
     waiting_for_restore_file = State()
+    waiting_for_lookup_query = State()
 
 
 def is_admin(user_id: int) -> bool:
@@ -748,13 +617,6 @@ def is_admin(user_id: int) -> bool:
 
 def remaining_seconds(expires_at: float) -> int:
     return max(0, int(expires_at - time.time()))
-
-
-def format_seconds_duration(total_sec: int) -> str:
-    sec = max(0, int(total_sec))
-    hrs, rem = divmod(sec, 3600)
-    mins, secs = divmod(rem, 60)
-    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
 def time_health_badge(expires_at: float) -> str:
@@ -767,7 +629,10 @@ def time_health_badge(expires_at: float) -> str:
 
 
 def format_countdown(expires_at: float) -> str:
-    return format_seconds_duration(remaining_seconds(expires_at))
+    rem = remaining_seconds(expires_at)
+    hrs, rem = divmod(rem, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hrs:02d}:{mins:02d}:{secs:02d}"
 
 
 def format_end_clock(expires_at: float) -> str:
@@ -809,6 +674,25 @@ def extract_verification_links(text: str) -> list[str]:
         if len(unique_urls) >= 3:
             break
     return unique_urls
+
+
+async def refresh_mailtm_token(email: str, password: str) -> str | None:
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=12)) as session:
+            async with session.post(
+                "https://api.mail.tm/token",
+                json={"address": email, "password": password},
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json()
+                new_tok = data.get("token")
+                if new_tok:
+                    update_email_token_db(email, str(new_tok))
+                    return str(new_tok)
+                return None
+    except Exception:
+        return None
 
 
 async def check_mailtm_health() -> str:
@@ -888,10 +772,19 @@ def join_channel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def banned_user_keyboard() -> InlineKeyboardMarkup:
+def bot_reopened_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📩 طلب إلغاء الحظر", callback_data="request_unban")]
+            [InlineKeyboardButton(text="🚀 /start", callback_data="trigger_start")]
+        ]
+    )
+
+
+def expiry_alert_keyboard(email: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔁 تجديد ساعة جديدة", callback_data=f"reset_timer:{email}")],
+            [InlineKeyboardButton(text="📬 فتح البريد", callback_data=f"open_email:{email}")],
         ]
     )
 
@@ -973,21 +866,22 @@ def single_message_keyboard(email: str, msg_id: str) -> InlineKeyboardMarkup:
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
-    store_btn_text = "🔴 إغلاق المتجر" if is_store_open() else "🟢 فتح المتجر"
+    bot_btn_text = "🔴 إغلاق البوت" if is_bot_open() else "🟢 فتح البوت"
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text=store_btn_text, callback_data="admin_toggle_store")],
+            [InlineKeyboardButton(text=bot_btn_text, callback_data="admin_toggle_bot")],
             [InlineKeyboardButton(text="📣 إرسال منشور للقناة", callback_data="admin_post_channel")],
             [InlineKeyboardButton(text="📡 إذاعة للجميع", callback_data="admin_broadcast")],
             [InlineKeyboardButton(text="✉️ رسالة لمستخدم (ID)", callback_data="admin_dm_user")],
             [
+                InlineKeyboardButton(text="🔍 بحث مستخدم / بريد", callback_data="admin_lookup"),
+                InlineKeyboardButton(text="📈 الإحصائيات", callback_data="admin_stats"),
+            ],
+            [
                 InlineKeyboardButton(text="💾 نسخ احتياطي", callback_data="admin_backup"),
                 InlineKeyboardButton(text="♻️ استرداد", callback_data="admin_restore"),
             ],
-            [
-                InlineKeyboardButton(text="🚫 المحظورون وفك الحظر", callback_data="admin_bans"),
-                InlineKeyboardButton(text="📈 الإحصائيات", callback_data="admin_stats"),
-            ],
+            [InlineKeyboardButton(text="🚫 المحظورون وفك الحظر", callback_data="admin_bans")],
         ]
     )
 
@@ -1011,7 +905,7 @@ def admin_back_keyboard(back_cb: str = "admin_panel") -> InlineKeyboardMarkup:
     )
 
 
-# --- التحقق الحقيقي من الاشتراك والحظر وحالة المتجر ---
+# --- التحقق الحقيقي من الاشتراك والحظر وحالة البوت ---
 async def check_real_subscription(user_id: int) -> bool:
     if is_admin(user_id) or not CHANNEL_ID:
         return True
@@ -1025,18 +919,18 @@ async def check_real_subscription(user_id: int) -> bool:
 
 def build_maintenance_message() -> str:
     return (
-        "🔴 <b>المتجر مغلق حالياً</b>\n"
+        "🔴 <b>البوت مغلق حالياً</b>\n"
         "────────────────────────\n"
         "🛠️ البوت تحت الصيانة، الرجاء العودة قريباً."
     )
 
 
-def build_banned_message() -> str:
+def build_reopened_message() -> str:
     return (
-        "🚫 <b>تم حظرك من استخدام البوت</b>\n"
+        "🟢 <b>البوت مفتوح ومتاح الآن</b>\n"
         "────────────────────────\n"
-        "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك.\n"
-        "يمكنك إرسال طلب إلغاء حظر عبر الزر بالأسفل (بحد أقصى ومؤقت زمني)."
+        "✨ انتهت الصيانة وعاد البوت للعمل بشكل طبيعي.\n"
+        "اضغط على زر <b>🚀 /start</b> لبدء الاستخدام من جديد."
     )
 
 
@@ -1052,7 +946,7 @@ def build_not_joined_message(user_id: int, is_reentry_after_leave: bool = False)
         f"{title}\n"
         "────────────────────────\n"
         "✨ اشتراكك في القناة شرط أساسي لتشغيل البوت والضغط على أي زر.\n"
-        f"⚠️ <b>تنبيه:</b> في حال مغادرة القناة وتكرار المحاولة ({remaining} محاولة متبقية من أصل {MAX_CHANNEL_STRIKES}) سيتم حظرك تلقائياً من البوت.\n\n"
+        f"⚠️ <b>تنبيه:</b> في حال مغادرة القناة وتكرار المحاولة ({remaining} محاولة متبقية) سيتم حظرك تلقائياً من البوت.\n\n"
         "1️⃣ اضغط على <b>انضم إلى قناة البوت</b>\n"
         "2️⃣ ثم اضغط على <b>تحقق من الاشتراك</b>"
     )
@@ -1069,21 +963,23 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
         return True
 
     if is_user_banned(user_id):
-        record_ban_rejoin_attempt(user_id)
-        ban_text = build_banned_message()
+        ban_text = (
+            "🚫 <b>تم حظرك من استخدام البوت</b>\n"
+            "────────────────────────\n"
+            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك."
+        )
         if isinstance(event, types.CallbackQuery):
             await event.answer("🚫 حسابك محظور من البوت.", show_alert=True)
             if event.message:
-                stop_live_timer(event.message.chat.id, event.message.message_id)
-                await event.message.edit_text(ban_text, reply_markup=banned_user_keyboard())
+                await event.message.edit_text(ban_text)
         else:
-            await event.answer(ban_text, reply_markup=banned_user_keyboard())
+            await event.answer(ban_text)
         return False
 
-    if not is_store_open():
+    if not is_bot_open():
         maint_text = build_maintenance_message()
         if isinstance(event, types.CallbackQuery):
-            await event.answer("🔴 المتجر مغلق — البوت تحت الصيانة.", show_alert=True)
+            await event.answer("🔴 البوت مغلق — البوت تحت الصيانة.", show_alert=True)
             if event.message:
                 stop_live_timer(event.message.chat.id, event.message.message_id)
                 await event.message.edit_text(maint_text)
@@ -1097,18 +993,20 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
 
     had_history = len(get_user_emails_db(user_id)) > 0 or channel_strikes.get(user_id, 0) > 0
     channel_strikes[user_id] = channel_strikes.get(user_id, 0) + 1
-    current_strikes = channel_strikes[user_id]
 
-    if current_strikes >= MAX_CHANNEL_STRIKES:
-        ban_user_db(user_id, leaves=current_strikes, rejoins=0)
-        final_ban = build_banned_message()
+    if channel_strikes[user_id] >= MAX_CHANNEL_STRIKES:
+        ban_user_db(user_id)
+        final_ban = (
+            "🚫 <b>تم حظرك من البوت تلقائياً</b>\n"
+            "────────────────────────\n"
+            "لأنك غادرت القناة وكررت المحاولة دون اشتراك رغم التنبيه."
+        )
         if isinstance(event, types.CallbackQuery):
             await event.answer("🚫 تم حظرك لعدم الاشتراك في القناة.", show_alert=True)
             if event.message:
-                stop_live_timer(event.message.chat.id, event.message.message_id)
-                await event.message.edit_text(final_ban, reply_markup=banned_user_keyboard())
+                await event.message.edit_text(final_ban)
         else:
-            await event.answer(final_ban, reply_markup=banned_user_keyboard())
+            await event.answer(final_ban)
         return False
 
     gate_text = build_not_joined_message(user_id, is_reentry_after_leave=had_history)
@@ -1120,74 +1018,6 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
     else:
         await event.answer(gate_text, reply_markup=join_channel_keyboard())
     return False
-
-
-# --- طلب إلغاء الحظر من المستخدم المحظور ---
-@dp.callback_query(F.data == "request_unban")
-async def cb_request_unban(callback: types.CallbackQuery) -> None:
-    user = callback.from_user
-    if not user:
-        return
-    uid = user.id
-
-    if not is_user_banned(uid):
-        await callback.answer("✅ حسابك غير محظور حالياً.", show_alert=True)
-        return
-
-    status = register_unban_request_db(uid)
-    if not status.get("allowed"):
-        if status.get("reason") == "cooldown":
-            rem_str = format_seconds_duration(int(status.get("remaining", 0)))
-            await callback.answer(
-                f"⏳ تم استنفاد حد الطلبات؛ المؤقت المتبقي: {rem_str}",
-                show_alert=True,
-            )
-            if callback.message:
-                try:
-                    await callback.message.edit_text(
-                        f"{build_banned_message()}\n\n⏳ <b>المؤقت النشط لطلبات فك الحظر:</b> <code>{rem_str}</code>",
-                        reply_markup=banned_user_keyboard(),
-                    )
-                except Exception:
-                    pass
-        return
-
-    full_name = user.full_name or "مستخدم"
-    uname = f"@{user.username}" if user.username else "بدون يوزر"
-    admin_alert = (
-        "📩 <b>طلب إلغاء حظر جديد</b>\n"
-        "────────────────────\n"
-        f"• الاسم: <b>{full_name}</b> ({uname})\n"
-        f"• المعرف (ID): <code>{uid}</code>\n"
-        "لفك الحظر، افتح <b>🚫 المحظورون وفك الحظر</b> من لوحة الأدمن وأرسل الآيدي."
-    )
-    for admin_id in ADMIN_IDS:
-        try:
-            await bot.send_message(chat_id=admin_id, text=admin_alert)
-            await asyncio.sleep(0.05)
-        except Exception:
-            pass
-
-    if status.get("cooldown_started"):
-        rem_str = format_seconds_duration(int(status.get("remaining", UNBAN_REQUEST_COOLDOWN_SECONDS)))
-        await callback.answer(
-            f"✅ تم إرسال طلبك وبدء مؤقت الانتظار ({rem_str}) بعد استنفاد حد الطلبات.",
-            show_alert=True,
-        )
-        if callback.message:
-            try:
-                await callback.message.edit_text(
-                    f"{build_banned_message()}\n\n⏳ <b>تم تفعيل المؤقت:</b> <code>{rem_str}</code>",
-                    reply_markup=banned_user_keyboard(),
-                )
-            except Exception:
-                pass
-    else:
-        left_req = int(status.get("left_requests", 0))
-        await callback.answer(
-            f"✅ تم إرسال طلب إلغاء الحظر للأدمن (الطلبات المتبقية قبل المؤقت: {left_req}).",
-            show_alert=True,
-        )
 
 
 # --- التحديث الحي للعداد ---
@@ -1238,6 +1068,7 @@ def stop_auto_inbox_watcher(email: str) -> None:
 
 
 async def _auto_inbox_worker(user_id: int, email: str, token: str) -> None:
+    current_token = token
     try:
         for _ in range(18):
             await asyncio.sleep(10)
@@ -1246,6 +1077,7 @@ async def _auto_inbox_worker(user_id: int, email: str, token: str) -> None:
             entry = get_email_entry_db(email, owner_id=user_id)
             if not entry:
                 return
+            current_token = entry["token"]
             rem_sec = remaining_seconds(entry["expires_at"])
             if rem_sec <= 0:
                 return
@@ -1259,14 +1091,16 @@ async def _auto_inbox_worker(user_id: int, email: str, token: str) -> None:
                             "⏳ <b>تنبيه قرب انتهاء البريد</b>\n"
                             f"📬 <b>البريد:</b> <code>{email}</code>\n"
                             f"⏱️ <b>المتبقي:</b> <code>{format_countdown(entry['expires_at'])}</code>\n"
-                            "يمكنك فتح البريد والضغط على <b>إعادة ضبط الساعة</b> لبدء ساعة جديدة."
+                            "يمكنك تجديد البريد مباشرة لبدء ساعة جديدة."
                         ),
-                        reply_markup=inside_email_keyboard(email),
+                        reply_markup=expiry_alert_keyboard(email),
                     )
                 except Exception:
                     pass
 
-            listing = await fetch_inbox_messages_list(token)
+            listing = await fetch_inbox_messages_list(
+                current_token, email=email, password=entry.get("password")
+            )
             if not listing.get("ok"):
                 continue
 
@@ -1277,7 +1111,9 @@ async def _auto_inbox_worker(user_id: int, email: str, token: str) -> None:
                 if unique_key in notified_message_ids:
                     continue
                 notified_message_ids.add(unique_key)
-                detail = await fetch_single_message_detail(token, msg_id)
+                detail = await fetch_single_message_detail(
+                    current_token, msg_id, email=email, password=entry.get("password")
+                )
                 if detail.get("ok"):
                     try:
                         await bot.send_message(
@@ -1317,7 +1153,7 @@ async def _periodic_cleanup_worker() -> None:
         return
 
 
-async def send_backup_document_to_admins() -> None:
+async def send_backup_document_to_admins(reason_label: str = "دورية (كل ساعتين)") -> None:
     if not ADMIN_IDS:
         return
     payload = export_backup_payload()
@@ -1325,7 +1161,7 @@ async def send_backup_document_to_admins() -> None:
     stamp = datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET_HOURS))).strftime("%Y%m%d_%H%M%S")
     doc = BufferedInputFile(raw_bytes, filename=f"shadow_mail_auto_backup_{stamp}.json")
     caption = (
-        "🕒 <b>نسخة احتياطية دورية (كل ساعتين) — Shadow Mail</b>\n"
+        f"🕒 <b>نسخة احتياطية {reason_label} — Shadow Mail</b>\n"
         f"• المستخدمون: <b>{len(payload['users'])}</b>\n"
         f"• البريدات: <b>{len(payload['emails'])}</b>\n"
         f"• المحظورون: <b>{len(payload['banned_users'])}</b>"
@@ -1340,9 +1176,10 @@ async def send_backup_document_to_admins() -> None:
 
 async def _periodic_backup_worker() -> None:
     try:
+        await send_backup_document_to_admins(reason_label="فورية عند التشغيل")
         while True:
             await asyncio.sleep(AUTO_BACKUP_INTERVAL_SECONDS)
-            await send_backup_document_to_admins()
+            await send_backup_document_to_admins(reason_label="دورية (كل ساعتين)")
     except asyncio.CancelledError:
         return
 
@@ -1381,16 +1218,88 @@ def build_welcome_gate_text(first_name: str) -> str:
     )
 
 
+async def render_start_screen(
+    user: types.User,
+    state: FSMContext,
+    reply_target: types.Message | types.CallbackQuery,
+    edit: bool = False,
+) -> None:
+    await state.clear()
+    register_known_user(user.id)
+
+    if is_admin(user.id):
+        bot_status = "🟢 مفتوح" if is_bot_open() else "🔴 مغلق"
+        admin_text = (
+            "🎛️ <b>مرحباً بك أيها الأدمن</b>\n"
+            f"حالة البوت حالياً: <b>{bot_status}</b>\n"
+            "اضغط على زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لعرض اللوحة."
+        )
+        if isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            stop_live_timer(reply_target.message.chat.id, reply_target.message.message_id)
+            await reply_target.message.answer(admin_text, reply_markup=admin_toggle_keyboard(panel_visible=False))
+        elif isinstance(reply_target, types.Message):
+            await reply_target.answer(admin_text, reply_markup=admin_toggle_keyboard(panel_visible=False))
+        return
+
+    if is_user_banned(user.id):
+        ban_text = (
+            "🚫 <b>تم حظرك من استخدام البوت</b>\n"
+            "────────────────────────\n"
+            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك."
+        )
+        if isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            await reply_target.message.edit_text(ban_text)
+        elif isinstance(reply_target, types.Message):
+            await reply_target.answer(ban_text, reply_markup=ReplyKeyboardRemove())
+        return
+
+    if not is_bot_open():
+        maint_text = build_maintenance_message()
+        if isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            stop_live_timer(reply_target.message.chat.id, reply_target.message.message_id)
+            await reply_target.message.edit_text(maint_text)
+        elif isinstance(reply_target, types.Message):
+            await reply_target.answer(maint_text, reply_markup=ReplyKeyboardRemove())
+        return
+
+    first_name = user.first_name or "صديقنا"
+    if await check_real_subscription(user.id):
+        channel_strikes.pop(user.id, None)
+        menu_text = (
+            "🌈 <b>القائمة الرئيسية — Shadow Mail</b>\n"
+            "💫 <i>اختر الخدمة التي تريدها الآن:</i>\n\n"
+            "• <b>إنشاء بريد عشوائي:</b> توليد بريد حصري لمدة ساعة.\n"
+            "• <b>إنشاء بريد باسم مخصص:</b> اختر الاسم الذي تريده قبل @.\n"
+            "• <b>بريداتي المحفوظة:</b> استعراض بريداتك النشطة وعدادها."
+        )
+        markup = main_menu_keyboard(user.id)
+        if edit and isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            stop_live_timer(reply_target.message.chat.id, reply_target.message.message_id)
+            await reply_target.message.edit_text(menu_text, reply_markup=markup)
+        elif isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            await reply_target.message.answer(menu_text, reply_markup=markup)
+        elif isinstance(reply_target, types.Message):
+            await reply_target.answer(menu_text, reply_markup=markup)
+    else:
+        gate_text = build_welcome_gate_text(first_name)
+        if edit and isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            await reply_target.message.edit_text(gate_text, reply_markup=join_channel_keyboard())
+        elif isinstance(reply_target, types.CallbackQuery) and reply_target.message:
+            await reply_target.message.answer(gate_text, reply_markup=join_channel_keyboard())
+        elif isinstance(reply_target, types.Message):
+            await reply_target.answer(gate_text, reply_markup=join_channel_keyboard())
+
+
 async def show_main_menu(target: types.Message | types.CallbackQuery, edit: bool = False) -> None:
     user = target.from_user
     if not user:
         return
 
     if is_admin(user.id):
-        store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
+        bot_status = "🟢 مفتوح" if is_bot_open() else "🔴 مغلق"
         admin_greet = (
             "🎛️ <b>وضع الأدمن — Shadow Mail</b>\n"
-            f"• حالة المتجر: <b>{store_status}</b>\n"
+            f"• حالة البوت: <b>{bot_status}</b>\n"
             "• استخدم زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإظهار أو إخفاء لوحة التحكم."
         )
         if isinstance(target, types.CallbackQuery) and target.message:
@@ -1419,48 +1328,19 @@ async def show_main_menu(target: types.Message | types.CallbackQuery, edit: bool
 
 # --- /start والتحقق ---
 @dp.message(CommandStart())
+@dp.message(Command("start"))
 async def cmd_start(message: types.Message, state: FSMContext) -> None:
-    await state.clear()
-    user = message.from_user
-    if not user:
+    if not message.from_user:
         return
-    register_known_user(user.id)
+    await render_start_screen(message.from_user, state, message, edit=False)
 
-    if is_admin(user.id):
-        store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
-        await message.answer(
-            "🎛️ <b>مرحباً بك أيها الأدمن</b>\n"
-            f"حالة المتجر حالياً: <b>{store_status}</b>\n"
-            "اضغط على زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لعرض اللوحة.",
-            reply_markup=admin_toggle_keyboard(panel_visible=False),
-        )
+
+@dp.callback_query(F.data == "trigger_start")
+async def cb_trigger_start(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user:
         return
-
-    if is_user_banned(user.id):
-        record_ban_rejoin_attempt(user.id)
-        await message.answer(
-            build_banned_message(),
-            reply_markup=banned_user_keyboard(),
-        )
-        return
-
-    if not is_store_open():
-        await message.answer(build_maintenance_message(), reply_markup=ReplyKeyboardRemove())
-        return
-
-    first_name = user.first_name or "صديقنا"
-    if await check_real_subscription(user.id):
-        channel_strikes.pop(user.id, None)
-        await message.answer(
-            "🌈 <b>القائمة الرئيسية — Shadow Mail</b>\n"
-            "💫 <i>اختر الخدمة التي تريدها الآن:</i>\n\n"
-            "• <b>إنشاء بريد عشوائي:</b> توليد بريد حصري لمدة ساعة.\n"
-            "• <b>إنشاء بريد باسم مخصص:</b> اختر الاسم الذي تريده قبل @.\n"
-            "• <b>بريداتي المحفوظة:</b> استعراض بريداتك النشطة وعدادها.",
-            reply_markup=main_menu_keyboard(user.id),
-        )
-    else:
-        await message.answer(build_welcome_gate_text(first_name), reply_markup=join_channel_keyboard())
+    await callback.answer("🚀 بدء جديد")
+    await render_start_screen(callback.from_user, state, callback, edit=False)
 
 
 @dp.callback_query(F.data == "verify_join")
@@ -1468,13 +1348,10 @@ async def cb_verify_join(callback: types.CallbackQuery) -> None:
     if not callback.from_user:
         return
     if is_user_banned(callback.from_user.id):
-        record_ban_rejoin_attempt(callback.from_user.id)
         await callback.answer("🚫 حسابك محظور من البوت.", show_alert=True)
-        if callback.message:
-            await callback.message.edit_text(build_banned_message(), reply_markup=banned_user_keyboard())
         return
-    if not is_admin(callback.from_user.id) and not is_store_open():
-        await callback.answer("🔴 المتجر مغلق — البوت تحت الصيانة.", show_alert=True)
+    if not is_admin(callback.from_user.id) and not is_bot_open():
+        await callback.answer("🔴 البوت مغلق — البوت تحت الصيانة.", show_alert=True)
         if callback.message:
             await callback.message.edit_text(build_maintenance_message())
         return
@@ -1515,7 +1392,41 @@ async def cb_about_bot(callback: types.CallbackQuery) -> None:
         await callback.message.edit_text(text, reply_markup=back_home_keyboard("back_main"))
 
 
-# --- إنشاء بريد عبر Mail.tm (عشوائي أو مخصص) ---
+# --- إنشاء بريد عبر Mail.tm مع دعم تعدد النطاقات (عشوائي أو مخصص) ---
+async def _try_create_mailtm_address(
+    session: aiohttp.ClientSession, user_id: int, addr: str, note: str
+) -> dict | None:
+    if is_email_active_now(addr):
+        return None
+    password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
+    payload = {"address": addr, "password": password}
+    async with session.post("https://api.mail.tm/accounts", json=payload) as acc_resp:
+        if acc_resp.status not in (200, 201):
+            return None
+    async with session.post("https://api.mail.tm/token", json=payload) as tok_resp:
+        if tok_resp.status != 200:
+            return None
+        tok_json = await tok_resp.json()
+        token = tok_json.get("token")
+        if not token:
+            return None
+    now = time.time()
+    expires_at = now + EMAIL_DURATION_SECONDS
+    save_email_record(user_id, addr, password, token, now, expires_at)
+    return {
+        "ok": True,
+        "note": note,
+        "entry": {
+            "email": addr,
+            "owner_id": user_id,
+            "password": password,
+            "token": token,
+            "created_at": now,
+            "expires_at": expires_at,
+        },
+    }
+
+
 async def provision_mailtm_account(user_id: int, custom_username: str | None = None) -> dict:
     expired_pairs = cleanup_expired_emails()
     if expired_pairs:
@@ -1527,101 +1438,74 @@ async def provision_mailtm_account(user_id: int, custom_username: str | None = N
             "error": f"لديك حالياً الحد الأقصى ({MAX_ACTIVE_EMAILS_PER_USER}) من البريدات النشطة. احذف بريداً أو انتظر انتهاء مدته أولاً.",
         }
 
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        async with session.get("https://api.mail.tm/domains") as resp:
-            if resp.status != 200:
-                return {"ok": False, "error": "تعذر الوصول إلى مزود البريد المؤقت حالياً."}
-            data = await resp.json()
-            domains = data.get("hydra:member") or []
-            if not domains:
-                return {"ok": False, "error": "لا توجد نطاقات بريد متاحة الآن."}
-            domain = domains[0]["domain"]
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            async with session.get("https://api.mail.tm/domains") as resp:
+                if resp.status != 200:
+                    await notify_admins_error("provision_mailtm_account:domains", f"HTTP {resp.status}")
+                    return {"ok": False, "error": "تعذر الوصول إلى مزود البريد المؤقت حالياً."}
+                data = await resp.json()
+                domains_raw = data.get("hydra:member") or []
+                domains = [str(d.get("domain")).strip() for d in domains_raw if d.get("domain")]
+                if not domains:
+                    await notify_admins_error("provision_mailtm_account:domains", "Empty domains list")
+                    return {"ok": False, "error": "لا توجد نطاقات بريد متاحة الآن."}
 
-        if custom_username:
-            clean_user = custom_username.lower()
-            candidate_email = f"{clean_user}@{domain}"
-            if is_email_active_now(candidate_email):
+            if custom_username:
+                clean_user = custom_username.lower()
+                primary_domain = domains[0]
+                candidate_email = f"{clean_user}@{primary_domain}"
+                if is_email_active_now(candidate_email):
+                    return {
+                        "ok": False,
+                        "active_conflict": True,
+                        "error": "هذا الاسم نشط ومحجوز حالياً لمستخدم آخر. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
+                    }
+
+                for dom in domains:
+                    direct_addr = f"{clean_user}@{dom}"
+                    created = await _try_create_mailtm_address(
+                        session,
+                        user_id,
+                        direct_addr,
+                        "🟢 تم حجز اسمك — مراقبة تلقائية مفعّلة",
+                    )
+                    if created:
+                        return created
+
+                for dom in domains:
+                    for _ in range(3):
+                        alt_addr = f"{clean_user}{random.randint(10, 9999)}@{dom}"
+                        created = await _try_create_mailtm_address(
+                            session,
+                            user_id,
+                            alt_addr,
+                            f"🟢 تم تجهيز عنوان قريب لاسمك ({alt_addr}) — مراقبة تلقائية مفعّلة",
+                        )
+                        if created:
+                            return created
+
                 return {
                     "ok": False,
-                    "active_conflict": True,
-                    "error": "هذا الاسم نشط ومحجوز حالياً لمستخدم آخر. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
+                    "active_conflict": False,
+                    "error": "تعذر إنشاء البريد بهذا الاسم حالياً. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
                 }
 
-            for suffix in [""] + [f"{clean_user}{random.randint(10, 9999)}" for _ in range(6)]:
-                addr = f"{clean_user}@{domain}" if suffix == "" else f"{suffix}@{domain}"
-                if is_email_active_now(addr):
-                    continue
-                password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
-                payload = {"address": addr, "password": password}
-                async with session.post("https://api.mail.tm/accounts", json=payload) as acc_resp:
-                    if acc_resp.status not in (200, 201):
-                        continue
-                async with session.post("https://api.mail.tm/token", json=payload) as tok_resp:
-                    if tok_resp.status != 200:
-                        continue
-                    tok_json = await tok_resp.json()
-                    token = tok_json.get("token")
-                    if not token:
-                        continue
-                now = time.time()
-                expires_at = now + EMAIL_DURATION_SECONDS
-                save_email_record(user_id, addr, password, token, now, expires_at)
-                note = (
-                    "🟢 تم حجز اسمك — مراقبة تلقائية مفعّلة"
-                    if addr == candidate_email
-                    else f"🟢 الاسم الأساسي كان مقيداً في المزود، فتم تجهيز عنوان بديل قريب ({addr})"
+            for _ in range(12):
+                chosen_domain = random.choice(domains)
+                username = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
+                email = f"{username}@{chosen_domain}"
+                created = await _try_create_mailtm_address(
+                    session,
+                    user_id,
+                    email,
+                    "🟢 بدأ العداد الآن — مراقبة تلقائية مفعّلة",
                 )
-                return {
-                    "ok": True,
-                    "note": note,
-                    "entry": {
-                        "email": addr,
-                        "owner_id": user_id,
-                        "password": password,
-                        "token": token,
-                        "created_at": now,
-                        "expires_at": expires_at,
-                    },
-                }
-
-            return {
-                "ok": False,
-                "active_conflict": False,
-                "error": "تعذر إنشاء البريد بهذا الاسم حالياً. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
-            }
-
-        for _ in range(12):
-            username = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
-            email = f"{username}@{domain}"
-            if is_email_active_now(email):
-                continue
-            password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
-            payload = {"address": email, "password": password}
-            async with session.post("https://api.mail.tm/accounts", json=payload) as acc_resp:
-                if acc_resp.status not in (200, 201):
-                    continue
-            async with session.post("https://api.mail.tm/token", json=payload) as tok_resp:
-                if tok_resp.status != 200:
-                    continue
-                tok_json = await tok_resp.json()
-                token = tok_json.get("token")
-                if not token:
-                    continue
-            now = time.time()
-            expires_at = now + EMAIL_DURATION_SECONDS
-            save_email_record(user_id, email, password, token, now, expires_at)
-            return {
-                "ok": True,
-                "note": "🟢 بدأ العداد الآن — مراقبة تلقائية مفعّلة",
-                "entry": {
-                    "email": email,
-                    "owner_id": user_id,
-                    "password": password,
-                    "token": token,
-                    "created_at": now,
-                    "expires_at": expires_at,
-                },
-            }
+                if created:
+                    return created
+    except Exception as e:
+        await notify_admins_error("provision_mailtm_account", str(e))
+        return {"ok": False, "error": "حدث خطأ مؤقت أثناء التواصل مع مزود البريد."}
 
     return {"ok": False, "error": "تعذر توليد بريد فريد حالياً، أعد المحاولة."}
 
@@ -1819,14 +1703,48 @@ async def cb_saved_emails(callback: types.CallbackQuery) -> None:
     )
 
 
-# --- جلب قائمة الرسائل ومحتوى وحذف وتفريغ الرسائل من Mail.tm ---
-async def fetch_inbox_messages_list(token: str) -> dict:
-    headers = {"Authorization": f"Bearer {token}"}
+# --- جلب قائمة الرسائل ومحتوى وحذف وتفريغ الرسائل مع تجديد تلقائي للتوكن ---
+async def _authed_mailtm_request(
+    method: str,
+    url: str,
+    token: str,
+    email: str | None = None,
+    password: str | None = None,
+) -> tuple[int, dict | None, str]:
+    active_token = token
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        async with session.get("https://api.mail.tm/messages", headers=headers) as resp:
-            if resp.status != 200:
-                return {"ok": False, "error": "تعذر الوصول لصندوق الوارد حالياً."}
-            data = await resp.json()
+        headers = {"Authorization": f"Bearer {active_token}"}
+        async with session.request(method, url, headers=headers) as resp:
+            if resp.status == 401 and email and password:
+                refreshed = await refresh_mailtm_token(email, password)
+                if refreshed:
+                    active_token = refreshed
+                    headers = {"Authorization": f"Bearer {active_token}"}
+                    async with session.request(method, url, headers=headers) as retry_resp:
+                        data = None
+                        if retry_resp.content_type == "application/json" or retry_resp.status == 200:
+                            try:
+                                data = await retry_resp.json()
+                            except Exception:
+                                data = None
+                        return retry_resp.status, data, active_token
+            data = None
+            if resp.content_type == "application/json" or resp.status == 200:
+                try:
+                    data = await resp.json()
+                except Exception:
+                    data = None
+            return resp.status, data, active_token
+
+
+async def fetch_inbox_messages_list(
+    token: str, email: str | None = None, password: str | None = None
+) -> dict:
+    status, data, _ = await _authed_mailtm_request(
+        "GET", "https://api.mail.tm/messages", token, email=email, password=password
+    )
+    if status != 200 or not isinstance(data, dict):
+        return {"ok": False, "error": "تعذر الوصول لصندوق الوارد حالياً."}
 
     members = data.get("hydra:member")
     if members is None:
@@ -1844,13 +1762,14 @@ async def fetch_inbox_messages_list(token: str) -> dict:
     return {"ok": True, "messages": parsed_list}
 
 
-async def fetch_single_message_detail(token: str, msg_id: str) -> dict:
-    headers = {"Authorization": f"Bearer {token}"}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        async with session.get(f"https://api.mail.tm/messages/{msg_id}", headers=headers) as m_resp:
-            if m_resp.status != 200:
-                return {"ok": False, "error": "تعذر قراءة تفاصيل الرسالة."}
-            msg_data = await m_resp.json()
+async def fetch_single_message_detail(
+    token: str, msg_id: str, email: str | None = None, password: str | None = None
+) -> dict:
+    status, msg_data, _ = await _authed_mailtm_request(
+        "GET", f"https://api.mail.tm/messages/{msg_id}", token, email=email, password=password
+    )
+    if status != 200 or not isinstance(msg_data, dict):
+        return {"ok": False, "error": "تعذر قراءة تفاصيل الرسالة."}
 
     sender = ((msg_data.get("from") or {}).get("address")) or "غير معروف"
     subject = msg_data.get("subject") or "(بدون عنوان)"
@@ -1880,11 +1799,13 @@ async def fetch_single_message_detail(token: str, msg_id: str) -> dict:
     }
 
 
-async def delete_mailtm_message(token: str, msg_id: str) -> bool:
-    headers = {"Authorization": f"Bearer {token}"}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
-        async with session.delete(f"https://api.mail.tm/messages/{msg_id}", headers=headers) as resp:
-            return resp.status in (200, 204)
+async def delete_mailtm_message(
+    token: str, msg_id: str, email: str | None = None, password: str | None = None
+) -> bool:
+    status, _, _ = await _authed_mailtm_request(
+        "DELETE", f"https://api.mail.tm/messages/{msg_id}", token, email=email, password=password
+    )
+    return status in (200, 204)
 
 
 def build_inbox_menu_text(email: str, messages_meta: list[dict]) -> str:
@@ -1903,7 +1824,13 @@ def build_single_message_text(email: str, detail: dict, auto_arrived: bool = Fal
     body = detail["body"]
     if len(body) > 900:
         body = body[:900] + "\n\n...(تم اختصار باقي الرسالة)"
-    otp_part = f"🔑 <b>كود التفعيل:</b> <code>{detail['otp']}</code>\n" if detail.get("otp") else ""
+    otp_block = ""
+    if detail.get("otp"):
+        otp_block = (
+            "════════════════════\n"
+            f"🔑 <b>كود التفعيل (OTP):</b> <code>{detail['otp']}</code>\n"
+            "════════════════════\n"
+        )
     links = detail.get("links") or []
     links_part = ""
     if links:
@@ -1916,7 +1843,7 @@ def build_single_message_text(email: str, detail: dict, auto_arrived: bool = Fal
         f"📬 <b>البريد:</b> <code>{email}</code>\n"
         f"👤 <b>المرسل:</b> {detail['sender']}\n"
         f"📝 <b>الموضوع:</b> {detail['subject']}\n"
-        f"{otp_part}"
+        f"{otp_block}"
         f"{links_part}\n"
         f"<b>المحتوى:</b>\n<code>{body}</code>"
     )
@@ -1934,7 +1861,9 @@ async def cb_open_inbox(callback: types.CallbackQuery) -> None:
         return
 
     set_active_email_db(callback.from_user.id, email)
-    res = await fetch_inbox_messages_list(entry["token"])
+    res = await fetch_inbox_messages_list(
+        entry["token"], email=email, password=entry.get("password")
+    )
     if not res.get("ok"):
         await callback.answer(f"⚠️ {res.get('error', 'حدث خطأ')}", show_alert=True)
         return
@@ -1964,7 +1893,9 @@ async def cb_refresh_inbox(callback: types.CallbackQuery) -> None:
         await callback.answer("⚠️ هذا البريد غير نشط.", show_alert=True)
         return
 
-    res = await fetch_inbox_messages_list(entry["token"])
+    res = await fetch_inbox_messages_list(
+        entry["token"], email=email, password=entry.get("password")
+    )
     if not res.get("ok"):
         await callback.answer(f"⚠️ {res.get('error', 'حدث خطأ')}", show_alert=True)
         return
@@ -1993,7 +1924,9 @@ async def cb_clear_inbox(callback: types.CallbackQuery) -> None:
         await callback.answer("⚠️ هذا البريد غير نشط.", show_alert=True)
         return
 
-    listing = await fetch_inbox_messages_list(entry["token"])
+    listing = await fetch_inbox_messages_list(
+        entry["token"], email=email, password=entry.get("password")
+    )
     if not listing.get("ok"):
         await callback.answer("⚠️ تعذر الوصول للرسائل الآن.", show_alert=True)
         return
@@ -2006,7 +1939,9 @@ async def cb_clear_inbox(callback: types.CallbackQuery) -> None:
     deleted_count = 0
     for m in msgs:
         msg_id = m["id"]
-        if await delete_mailtm_message(entry["token"], msg_id):
+        if await delete_mailtm_message(
+            entry["token"], msg_id, email=email, password=entry.get("password")
+        ):
             deleted_count += 1
             notified_message_ids.discard(f"{email}:{msg_id}")
 
@@ -2033,7 +1968,9 @@ async def cb_read_msg(callback: types.CallbackQuery) -> None:
         await callback.answer("⚠️ هذا البريد غير نشط.", show_alert=True)
         return
 
-    detail = await fetch_single_message_detail(entry["token"], msg_id)
+    detail = await fetch_single_message_detail(
+        entry["token"], msg_id, email=email, password=entry.get("password")
+    )
     if not detail.get("ok"):
         await callback.answer(f"⚠️ {detail.get('error', 'تعذر فتح الرسالة')}", show_alert=True)
         return
@@ -2061,14 +1998,18 @@ async def cb_delete_single_message(callback: types.CallbackQuery) -> None:
         await callback.answer("⚠️ هذا البريد غير نشط.", show_alert=True)
         return
 
-    deleted = await delete_mailtm_message(entry["token"], msg_id)
+    deleted = await delete_mailtm_message(
+        entry["token"], msg_id, email=email, password=entry.get("password")
+    )
     if not deleted:
         await callback.answer("⚠️ تعذر حذف الرسالة الآن.", show_alert=True)
         return
 
     notified_message_ids.discard(f"{email}:{msg_id}")
     await callback.answer("🗑️ تم حذف الرسالة بنجاح.")
-    listing = await fetch_inbox_messages_list(entry["token"])
+    listing = await fetch_inbox_messages_list(
+        entry["token"], email=email, password=entry.get("password")
+    )
     msgs = listing.get("messages") or [] if listing.get("ok") else []
     if callback.message:
         if msgs:
@@ -2114,10 +2055,10 @@ async def cb_refresh_email(callback: types.CallbackQuery) -> None:
 
 # --- لوحة تحكم الأدمن عبر زر الكيبورد السفلي فقط ---
 def build_admin_dashboard_text() -> str:
-    store_badge = "🟢 المتجر مفتوح" if is_store_open() else "🔴 المتجر مغلق"
+    bot_badge = "🟢 البوت مفتوح" if is_bot_open() else "🔴 البوت مغلق"
     return (
         "🎛️ <b>لوحة تحكم الأدمن — Shadow Mail</b>\n"
-        f"حالة المتجر: <b>{store_badge}</b>\n\n"
+        f"حالة البوت: <b>{bot_badge}</b>\n\n"
         "اختر الإجراء المطلوب:"
     )
 
@@ -2155,19 +2096,19 @@ async def handle_admin_keyboard_toggle(message: types.Message, state: FSMContext
         await send_admin_dashboard(message, edit=False)
 
 
-@dp.callback_query(F.data == "admin_toggle_store")
-async def cb_admin_toggle_store(callback: types.CallbackQuery) -> None:
+@dp.callback_query(F.data == "admin_toggle_bot")
+async def cb_admin_toggle_bot(callback: types.CallbackQuery) -> None:
     if not callback.from_user or not is_admin(callback.from_user.id):
         await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
         return
 
-    currently_open = is_store_open()
+    currently_open = is_bot_open()
     new_open_state = not currently_open
-    set_store_open(new_open_state)
+    set_bot_open(new_open_state)
 
+    recipients = [uid for uid in get_known_users() if not is_admin(uid) and not is_user_banned(uid)]
     if not new_open_state:
-        await callback.answer("🔴 تم إغلاق المتجر وإرسال إشعار الصيانة للمستخدمين.", show_alert=True)
-        recipients = [uid for uid in get_known_users() if not is_admin(uid) and not is_user_banned(uid)]
+        await callback.answer("🔴 تم إغلاق البوت وإرسال إشعار الصيانة للمستخدمين.", show_alert=True)
         for uid in recipients:
             try:
                 await bot.send_message(
@@ -2179,10 +2120,81 @@ async def cb_admin_toggle_store(callback: types.CallbackQuery) -> None:
             except Exception:
                 pass
     else:
-        await callback.answer("🟢 تم فتح المتجر وعاد للعمل بشكل طبيعي.", show_alert=True)
+        await callback.answer("🟢 تم فتح البوت وإرسال إشعار التشغيل للمستخدمين.", show_alert=True)
+        for uid in recipients:
+            try:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=build_reopened_message(),
+                    reply_markup=bot_reopened_keyboard(),
+                )
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
 
     if callback.message:
         await send_admin_dashboard(callback.message, edit=True)
+
+
+@dp.callback_query(F.data == "admin_lookup")
+async def cb_admin_lookup(callback: types.CallbackQuery, state: FSMContext) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+    await state.set_state(AdminStates.waiting_for_lookup_query)
+    await callback.answer("🔍 أرسل User ID أو بريد")
+    if callback.message:
+        await callback.message.edit_text(
+            "🔍 <b>بحث سريع عن مستخدم أو بريد</b>\n\n"
+            "أرسل الآن رقم <code>User ID</code> أو عنوان <code>البريد المؤقت</code> لفحص حالته:",
+            reply_markup=admin_back_keyboard("admin_panel"),
+        )
+
+
+@dp.message(AdminStates.waiting_for_lookup_query)
+async def handle_admin_lookup_query(message: types.Message, state: FSMContext) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        await state.clear()
+        return
+    query = (message.text or "").strip()
+    await state.clear()
+
+    if query.isdigit():
+        uid = int(query)
+        banned = is_user_banned(uid)
+        subbed = await check_real_subscription(uid)
+        user_emails = get_user_emails_db(uid)
+        active_em = get_active_email_db(uid)
+        if user_emails:
+            em_lines = "\n".join(
+                f"   ◦ <code>{e['email']}</code> — ⏱️ <code>{format_countdown(e['expires_at'])}</code>"
+                for e in user_emails
+            )
+        else:
+            em_lines = "   ◦ لا توجد بريدات نشطة حالياً"
+        report = (
+            "🔍 <b>نتيجة البحث عن مستخدم</b>\n\n"
+            f"• المعرف: <code>{uid}</code>\n"
+            f"• الحالة: <b>{'🚫 محظور' if banned else '✅ غير محظور'}</b>\n"
+            f"• اشتراك القناة: <b>{'✅ مشترك' if subbed else '❌ غير مشترك'}</b>\n"
+            f"• البريد النشط الحالي: <code>{active_em or 'لا يوجد'}</code>\n"
+            f"• البريدات ({len(user_emails)}/{MAX_ACTIVE_EMAILS_PER_USER}):\n{em_lines}"
+        )
+        await message.answer(report, reply_markup=admin_panel_keyboard())
+        return
+
+    entry = get_email_entry_db(query)
+    if entry:
+        report = (
+            "🔍 <b>نتيجة البحث عن بريد</b>\n\n"
+            f"• البريد: <code>{entry['email']}</code>\n"
+            f"• المالك (ID): <code>{entry['owner_id']}</code>\n"
+            f"• المتبقي: <code>{format_countdown(entry['expires_at'])}</code> ({time_health_badge(entry['expires_at'])})\n"
+            f"• ينتهي الساعة: <b>{format_end_clock(entry['expires_at'])}</b>"
+        )
+    else:
+        report = f"🔍 لم يتم العثور على بريد نشط مطابق لـ <code>{query}</code>."
+    await message.answer(report, reply_markup=admin_panel_keyboard())
 
 
 @dp.callback_query(F.data == "admin_backup")
@@ -2291,10 +2303,10 @@ async def cb_admin_stats(callback: types.CallbackQuery) -> None:
     await callback.answer("📈 جاري فحص الإحصائيات...")
     mailtm_status = await check_mailtm_health()
     robot_block = await fetch_uptimerobot_details("shadowmail.onrender.com")
-    store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
+    bot_status = "🟢 مفتوح" if is_bot_open() else "🔴 مغلق"
     text = (
         "📈 <b>إحصائيات Shadow Mail</b>\n\n"
-        f"• حالة المتجر: <b>{store_status}</b>\n"
+        f"• حالة البوت: <b>{bot_status}</b>\n"
         f"{robot_block}\n"
         f"• المستخدمون المسجلون: <b>{len(get_known_users())}</b>\n"
         f"• البريدات النشطة حالياً: <b>{count_active_emails_db()}</b>\n"
@@ -2404,7 +2416,7 @@ async def handle_admin_channel_button_and_publish(message: types.Message, state:
             reply_markup=admin_panel_keyboard(),
         )
     except Exception as e:
-        logging.error(f"Failed to send channel post: {e}")
+        await notify_admins_error("admin_post_channel", str(e))
         await state.clear()
         await message.answer(
             "😅 <b>تعذر النشر في القناة</b>\n"
@@ -2529,23 +2541,14 @@ async def cb_admin_bans(callback: types.CallbackQuery, state: FSMContext) -> Non
         await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
         return
     await state.set_state(AdminStates.waiting_for_unban_id)
-    banned_items = get_banned_users_details()
-    if banned_items:
-        lines = []
-        for item in banned_items[:15]:
-            lines.append(
-                f"• <code>{item['user_id']}</code> — مغادرات: <b>{item['leave_count']}</b> | محاولات رجوع: <b>{item['rejoin_count']}</b>"
-            )
-        banned_block = "\n".join(lines)
-    else:
-        banned_block = "لا يوجد محظورون حالياً"
-
+    banned = get_banned_users()
+    banned_str = "، ".join(f"<code>{u}</code>" for u in banned[:20]) if banned else "لا يوجد محظورون حالياً"
     await callback.answer("🚫 إدارة المحظورين")
     if callback.message:
         await callback.message.edit_text(
             "🚫 <b>إدارة المحظورين وفك الحظر</b>\n\n"
-            f"• عدد المحظورين: <b>{len(banned_items)}</b>\n"
-            f"{banned_block}\n\n"
+            f"• عدد المحظورين: <b>{len(banned)}</b>\n"
+            f"• القائمة: {banned_str}\n\n"
             "أرسل رقم <code>User ID</code> لفك الحظر عنه فوراً:",
             reply_markup=admin_back_keyboard("admin_panel"),
         )
@@ -2564,26 +2567,8 @@ async def handle_admin_unban_id(message: types.Message, state: FSMContext) -> No
     unban_user_db(uid)
     channel_strikes.pop(uid, None)
     await state.clear()
-
-    notice_sent = False
-    try:
-        await bot.send_message(
-            chat_id=uid,
-            text=(
-                "✅ <b>تم إلغاء الحظر عن حسابك من البوت</b>\n"
-                "────────────────────\n"
-                "⚠️ <b>تنبيه مهم:</b> يجب عليك عدم تكرار المغادرة من القناة مرة أخرى، "
-                "وفي حال تكرار ذلك سيتم حظرك نهائياً من البوت.\n"
-                "اضغط على <code>/start</code> لمتابعة الاستخدام."
-            ),
-        )
-        notice_sent = True
-    except Exception as e:
-        logging.error(f"Unban notification error to {uid}: {e}")
-
-    status_note = " وتم إرسال رسالة التنبيه للمستخدم." if notice_sent else " (تعذر إرسال رسالة خاصة للمستخدم)."
     await message.answer(
-        f"✅ تم فك الحظر عن المستخدم <code>{uid}</code> بنجاح{status_note}",
+        f"✅ تم فك الحظر عن المستخدم <code>{uid}</code> بنجاح.",
         reply_markup=admin_panel_keyboard(),
     )
 
@@ -2619,7 +2604,7 @@ async def on_startup(bot: Bot) -> None:
     if periodic_backup_task is None or periodic_backup_task.done():
         periodic_backup_task = asyncio.create_task(_periodic_backup_worker())
     if not RENDER_EXTERNAL_URL:
-        logging.error("RENDER_EXTERNAL_URL is missing!")
+        await notify_admins_error("on_startup", "RENDER_EXTERNAL_URL is missing!")
         return
     webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
     await bot.set_webhook(url=webhook_url, drop_pending_updates=True)
