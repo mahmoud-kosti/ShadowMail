@@ -55,6 +55,7 @@ LOW_TIME_WARNING_SECONDS = 300  # تنبيه عند بقاء 5 دقائق أو �
 AUTO_EXPIRY_ALERT_SECONDS = 180  # إشعار تلقائي قبل الانتهاء بـ 3 دقائق
 MAX_CHANNEL_STRIKES = 2  # عدد المحاولات بدون اشتراك قبل الحظر
 MAX_ACTIVE_EMAILS_PER_USER = 3  # حد أقصى للبريدات النشطة لكل مستخدم
+AUTO_BACKUP_INTERVAL_SECONDS = 7200  # إرسال نسخة احتياطية للأدمن كل ساعتين
 
 if RENDER_EXTERNAL_URL and RENDER_EXTERNAL_URL.endswith("/"):
     RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
@@ -72,6 +73,7 @@ notified_message_ids: set[str] = set()
 expiry_warned_emails: set[str] = set()
 expired_notified_emails: set[str] = set()
 periodic_cleanup_task: asyncio.Task | None = None
+periodic_backup_task: asyncio.Task | None = None
 
 
 # --- قاعدة البيانات SQLite ---
@@ -175,7 +177,6 @@ def import_backup_payload(payload: dict) -> tuple[bool, str]:
     if not all(isinstance(x, list) for x in (users, emails, banned)) or not isinstance(settings, dict):
         return False, "بنية البيانات داخل ملف النسخة الاحتياطية غير صالحة."
 
-    # إيقاف المراقبات الحالية قبل الاستبدال
     for em in list(auto_inbox_tasks.keys()):
         stop_auto_inbox_watcher(em)
 
@@ -1061,6 +1062,36 @@ async def _periodic_cleanup_worker() -> None:
             expired_pairs = cleanup_expired_emails()
             if expired_pairs:
                 await notify_expired_emails(expired_pairs)
+    except asyncio.CancelledError:
+        return
+
+
+async def send_backup_document_to_admins() -> None:
+    if not ADMIN_IDS:
+        return
+    payload = export_backup_payload()
+    raw_bytes = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    stamp = datetime.now(timezone(timedelta(hours=TIMEZONE_OFFSET_HOURS))).strftime("%Y%m%d_%H%M%S")
+    doc = BufferedInputFile(raw_bytes, filename=f"shadow_mail_auto_backup_{stamp}.json")
+    caption = (
+        "🕒 <b>نسخة احتياطية دورية (كل ساعتين) — Shadow Mail</b>\n"
+        f"• المستخدمون: <b>{len(payload['users'])}</b>\n"
+        f"• البريدات: <b>{len(payload['emails'])}</b>\n"
+        f"• المحظورون: <b>{len(payload['banned_users'])}</b>"
+    )
+    for admin_id in ADMIN_IDS:
+        try:
+            await bot.send_document(chat_id=admin_id, document=doc, caption=caption)
+            await asyncio.sleep(0.05)
+        except Exception as e:
+            logging.error(f"Auto backup send error to admin {admin_id}: {e}")
+
+
+async def _periodic_backup_worker() -> None:
+    try:
+        while True:
+            await asyncio.sleep(AUTO_BACKUP_INTERVAL_SECONDS)
+            await send_backup_document_to_admins()
     except asyncio.CancelledError:
         return
 
@@ -2300,11 +2331,13 @@ async def handle_ping(request: web.Request) -> web.Response:
 
 
 async def on_startup(bot: Bot) -> None:
-    global periodic_cleanup_task
+    global periodic_cleanup_task, periodic_backup_task
     init_db()
     resume_active_watchers_on_startup()
     if periodic_cleanup_task is None or periodic_cleanup_task.done():
         periodic_cleanup_task = asyncio.create_task(_periodic_cleanup_worker())
+    if periodic_backup_task is None or periodic_backup_task.done():
+        periodic_backup_task = asyncio.create_task(_periodic_backup_worker())
     if not RENDER_EXTERNAL_URL:
         logging.error("RENDER_EXTERNAL_URL is missing!")
         return
