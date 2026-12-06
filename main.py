@@ -18,7 +18,13 @@ from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+)
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 # --- الإعدادات الأساسية ---
@@ -95,6 +101,46 @@ def init_db() -> None:
                 user_id INTEGER PRIMARY KEY
             )
             """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        cur.execute(
+            "INSERT OR IGNORE INTO bot_settings (key, value) VALUES ('store_open', '1')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def is_store_open() -> bool:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        row = conn.execute(
+            "SELECT value FROM bot_settings WHERE key = 'store_open'"
+        ).fetchone()
+        if not row:
+            return True
+        return str(row[0]) == "1"
+    finally:
+        conn.close()
+
+
+def set_store_open(open_state: bool) -> None:
+    val = "1" if open_state else "0"
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        conn.execute(
+            """
+            INSERT INTO bot_settings (key, value) VALUES ('store_open', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (val,),
         )
         conn.commit()
     finally:
@@ -210,7 +256,7 @@ async def notify_expired_emails(expired_pairs: list[tuple[str, int]]) -> None:
             pass
 
 
-def is_email_reserved(email: str) -> bool:
+def is_email_active_now(email: str) -> bool:
     cleanup_expired_emails()
     conn = sqlite3.connect(DB_PATH)
     try:
@@ -503,9 +549,16 @@ def main_menu_keyboard(user_id: int) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="📚 بريداتي المحفوظة", callback_data="saved_emails")],
         [InlineKeyboardButton(text="🌟 عن البوت", callback_data="about_bot")],
     ]
-    if is_admin(user_id):
-        rows.append([InlineKeyboardButton(text="🎛️ لوحة تحكم الأدمن", callback_data="admin_panel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_toggle_keyboard(panel_visible: bool = False) -> ReplyKeyboardMarkup:
+    label = "🙈 إخفاء لوحة التحكم" if panel_visible else "🎛️ لوحة تحكم الأدمن"
+    return ReplyKeyboardMarkup(
+        keyboard=[[KeyboardButton(text=label)]],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 
 def inside_email_keyboard(email: str) -> InlineKeyboardMarkup:
@@ -566,8 +619,12 @@ def single_message_keyboard(email: str, msg_id: str) -> InlineKeyboardMarkup:
 
 
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    store_btn_text = (
+        "🔴 إغلاق المتجر" if is_store_open() else "🟢 فتح المتجر"
+    )
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [InlineKeyboardButton(text=store_btn_text, callback_data="admin_toggle_store")],
             [InlineKeyboardButton(text="📣 إرسال منشور للقناة", callback_data="admin_post_channel")],
             [InlineKeyboardButton(text="📡 إذاعة للجميع", callback_data="admin_broadcast")],
             [InlineKeyboardButton(text="✉️ رسالة لمستخدم (ID)", callback_data="admin_dm_user")],
@@ -575,7 +632,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🚫 المحظورون وفك الحظر", callback_data="admin_bans"),
                 InlineKeyboardButton(text="📈 الإحصائيات", callback_data="admin_stats"),
             ],
-            [InlineKeyboardButton(text="🏠 القائمة الرئيسية", callback_data="back_main")],
+            [InlineKeyboardButton(text="🙈 إخفاء اللوحة", callback_data="admin_hide_panel")],
         ]
     )
 
@@ -591,7 +648,15 @@ def back_home_keyboard(back_cb: str = "back_main") -> InlineKeyboardMarkup:
     )
 
 
-# --- التحقق الحقيقي من الاشتراك والحظر ---
+def admin_back_keyboard(back_cb: str = "admin_panel") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ رجوع للوحة الأدمن", callback_data=back_cb)]
+        ]
+    )
+
+
+# --- التحقق الحقيقي من الاشتراك والحظر وحالة المتجر ---
 async def check_real_subscription(user_id: int) -> bool:
     if is_admin(user_id) or not CHANNEL_ID:
         return True
@@ -601,6 +666,14 @@ async def check_real_subscription(user_id: int) -> bool:
     except Exception as e:
         logging.error(f"Subscription check error for {user_id}: {e}")
         return False
+
+
+def build_maintenance_message() -> str:
+    return (
+        "🔴 <b>المتجر مغلق حالياً</b>\n"
+        "────────────────────────\n"
+        "🛠️ البوت تحت الصيانة، الرجاء العودة قريباً."
+    )
 
 
 def build_not_joined_message(user_id: int, is_reentry_after_leave: bool = False) -> str:
@@ -643,6 +716,17 @@ async def enforce_subscription(event: types.Message | types.CallbackQuery) -> bo
                 await event.message.edit_text(ban_text)
         else:
             await event.answer(ban_text)
+        return False
+
+    if not is_store_open():
+        maint_text = build_maintenance_message()
+        if isinstance(event, types.CallbackQuery):
+            await event.answer("🔴 المتجر مغلق — البوت تحت الصيانة.", show_alert=True)
+            if event.message:
+                stop_live_timer(event.message.chat.id, event.message.message_id)
+                await event.message.edit_text(maint_text)
+        else:
+            await event.answer(maint_text)
         return False
 
     if await check_real_subscription(user_id):
@@ -843,6 +927,21 @@ async def show_main_menu(target: types.Message | types.CallbackQuery, edit: bool
     user = target.from_user
     if not user:
         return
+
+    if is_admin(user.id):
+        store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
+        admin_greet = (
+            "🎛️ <b>وضع الأدمن — Shadow Mail</b>\n"
+            f"• حالة المتجر: <b>{store_status}</b>\n"
+            "• استخدم زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإظهار أو إخفاء لوحة التحكم."
+        )
+        if isinstance(target, types.CallbackQuery) and target.message:
+            stop_live_timer(target.message.chat.id, target.message.message_id)
+            await target.message.answer(admin_greet, reply_markup=admin_toggle_keyboard(panel_visible=False))
+        elif isinstance(target, types.Message):
+            await target.answer(admin_greet, reply_markup=admin_toggle_keyboard(panel_visible=False))
+        return
+
     text = (
         "🌈 <b>القائمة الرئيسية — Shadow Mail</b>\n"
         "💫 <i>اختر الخدمة التي تريدها الآن:</i>\n\n"
@@ -857,7 +956,7 @@ async def show_main_menu(target: types.Message | types.CallbackQuery, edit: bool
     elif isinstance(target, types.CallbackQuery) and target.message:
         await target.message.answer(text, reply_markup=markup)
     elif isinstance(target, types.Message):
-        await target.answer(text, reply_markup=markup)
+        await target.answer(text, reply_markup=markup, reply_markup_remove=False)
 
 
 # --- /start والتحقق ---
@@ -869,18 +968,40 @@ async def cmd_start(message: types.Message, state: FSMContext) -> None:
         return
     register_known_user(user.id)
 
+    if is_admin(user.id):
+        store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
+        await message.answer(
+            "🎛️ <b>مرحباً بك أيها الأدمن</b>\n"
+            f"حالة المتجر حالياً: <b>{store_status}</b>\n"
+            "اضغط على زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لعرض اللوحة.",
+            reply_markup=admin_toggle_keyboard(panel_visible=False),
+        )
+        return
+
     if is_user_banned(user.id):
         await message.answer(
             "🚫 <b>تم حظرك من استخدام البوت</b>\n"
             "────────────────────────\n"
-            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك."
+            "بسبب مغادرة القناة وتكرار المحاولة بدون اشتراك.",
+            reply_markup=ReplyKeyboardRemove(),
         )
+        return
+
+    if not is_store_open():
+        await message.answer(build_maintenance_message(), reply_markup=ReplyKeyboardRemove())
         return
 
     first_name = user.first_name or "صديقنا"
     if await check_real_subscription(user.id):
         channel_strikes.pop(user.id, None)
-        await show_main_menu(message, edit=False)
+        await message.answer(
+            "🌈 <b>القائمة الرئيسية — Shadow Mail</b>\n"
+            "💫 <i>اختر الخدمة التي تريدها الآن:</i>\n\n"
+            "• <b>إنشاء بريد عشوائي:</b> توليد بريد حصري لمدة ساعة.\n"
+            "• <b>إنشاء بريد باسم مخصص:</b> اختر الاسم الذي تريده قبل @.\n"
+            "• <b>بريداتي المحفوظة:</b> استعراض بريداتك النشطة وعدادها.",
+            reply_markup=main_menu_keyboard(user.id),
+        )
     else:
         await message.answer(build_welcome_gate_text(first_name), reply_markup=join_channel_keyboard())
 
@@ -891,6 +1012,11 @@ async def cb_verify_join(callback: types.CallbackQuery) -> None:
         return
     if is_user_banned(callback.from_user.id):
         await callback.answer("🚫 حسابك محظور من البوت.", show_alert=True)
+        return
+    if not is_admin(callback.from_user.id) and not is_store_open():
+        await callback.answer("🔴 المتجر مغلق — البوت تحت الصيانة.", show_alert=True)
+        if callback.message:
+            await callback.message.edit_text(build_maintenance_message())
         return
 
     if await check_real_subscription(callback.from_user.id):
@@ -907,6 +1033,9 @@ async def cb_back_main(callback: types.CallbackQuery, state: FSMContext) -> None
     if not await enforce_subscription(callback):
         return
     await callback.answer("🏠 القائمة الرئيسية")
+    if is_admin(callback.from_user.id):
+        await send_admin_dashboard(callback.message, edit=True)
+        return
     await show_main_menu(callback, edit=True)
 
 
@@ -949,46 +1078,64 @@ async def provision_mailtm_account(user_id: int, custom_username: str | None = N
             domain = domains[0]["domain"]
 
         if custom_username:
-            candidate_email = f"{custom_username.lower()}@{domain}"
-            if is_email_reserved(candidate_email):
+            clean_user = custom_username.lower()
+            candidate_email = f"{clean_user}@{domain}"
+            if is_email_active_now(candidate_email):
                 return {
                     "ok": False,
-                    "error": "هذا الاسم محجوز حالياً لمستخدم آخر، جرّب اسماً آخر.",
+                    "active_conflict": True,
+                    "error": "هذا الاسم نشط ومحجوز حالياً لمستخدم آخر. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
                 }
-            password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
-            payload = {"address": candidate_email, "password": password}
-            async with session.post("https://api.mail.tm/accounts", json=payload) as acc_resp:
-                if acc_resp.status not in (200, 201):
-                    return {
-                        "ok": False,
-                        "error": "الاسم المخصص غير متاح أو مستخدم مسبقاً، اختر اسماً آخر.",
-                    }
-            async with session.post("https://api.mail.tm/token", json=payload) as tok_resp:
-                if tok_resp.status != 200:
-                    return {"ok": False, "error": "تعذر تفعيل جلسة البريد المخصص."}
-                tok_json = await tok_resp.json()
-                token = tok_json.get("token")
-                if not token:
-                    return {"ok": False, "error": "تعذر استلام رمز الدخول للبريد."}
-            now = time.time()
-            expires_at = now + EMAIL_DURATION_SECONDS
-            save_email_record(user_id, candidate_email, password, token, now, expires_at)
+
+            # نحاول إنشاء الحساب المطلوب بالاسم المرسل؛ وإذا كان مسجلاً مسبقاً على Mail.tm لأنه استُخدم وحُذف سابقاً، نولّد لاحقة فريدة تلقائياً دون تعطيله
+            tried_addresses: list[str] = [candidate_email]
+            for suffix in [""] + [f"{clean_user}{random.randint(10, 9999)}" for _ in range(6)]:
+                addr = f"{clean_user}@{domain}" if suffix == "" else f"{suffix}@{domain}"
+                if is_email_active_now(addr):
+                    continue
+                password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
+                payload = {"address": addr, "password": password}
+                async with session.post("https://api.mail.tm/accounts", json=payload) as acc_resp:
+                    if acc_resp.status not in (200, 201):
+                        continue
+                async with session.post("https://api.mail.tm/token", json=payload) as tok_resp:
+                    if tok_resp.status != 200:
+                        continue
+                    tok_json = await tok_resp.json()
+                    token = tok_json.get("token")
+                    if not token:
+                        continue
+                now = time.time()
+                expires_at = now + EMAIL_DURATION_SECONDS
+                save_email_record(user_id, addr, password, token, now, expires_at)
+                note = (
+                    "🟢 تم حجز اسمك — مراقبة تلقائية مفعّلة"
+                    if addr == candidate_email
+                    else f"🟢 الاسم الأساسي كان مقيداً في المزود، فتم تجهيز عنوان بديل قريب ({addr})"
+                )
+                return {
+                    "ok": True,
+                    "note": note,
+                    "entry": {
+                        "email": addr,
+                        "owner_id": user_id,
+                        "password": password,
+                        "token": token,
+                        "created_at": now,
+                        "expires_at": expires_at,
+                    },
+                }
+
             return {
-                "ok": True,
-                "entry": {
-                    "email": candidate_email,
-                    "owner_id": user_id,
-                    "password": password,
-                    "token": token,
-                    "created_at": now,
-                    "expires_at": expires_at,
-                },
+                "ok": False,
+                "active_conflict": False,
+                "error": "تعذر إنشاء البريد بهذا الاسم حالياً. أرسل اسماً آخر الآن ليتم إنشاؤه فوراً.",
             }
 
         for _ in range(12):
             username = "".join(random.choices(string.ascii_lowercase + string.digits, k=10))
             email = f"{username}@{domain}"
-            if is_email_reserved(email):
+            if is_email_active_now(email):
                 continue
             password = "".join(random.choices(string.ascii_letters + string.digits, k=14))
             payload = {"address": email, "password": password}
@@ -1007,6 +1154,7 @@ async def provision_mailtm_account(user_id: int, custom_username: str | None = N
             save_email_record(user_id, email, password, token, now, expires_at)
             return {
                 "ok": True,
+                "note": "🟢 بدأ العداد الآن — مراقبة تلقائية مفعّلة",
                 "entry": {
                     "email": email,
                     "owner_id": user_id,
@@ -1048,7 +1196,7 @@ async def cb_create_random_email(callback: types.CallbackQuery) -> None:
     entry = res["entry"]
     email = entry["email"]
     await callback.message.edit_text(
-        build_email_card_text(entry, status_note="🟢 بدأ العداد الآن — مراقبة تلقائية مفعّلة"),
+        build_email_card_text(entry, status_note=res.get("note", "🟢 بدأ العداد الآن — مراقبة تلقائية مفعّلة")),
         reply_markup=inside_email_keyboard(email),
     )
     start_live_timer(callback.from_user.id, email, callback.message.chat.id, callback.message.message_id)
@@ -1079,26 +1227,28 @@ async def handle_custom_username(message: types.Message, state: FSMContext) -> N
     if not re.fullmatch(r"[a-z0-9._-]{3,20}", raw_name):
         await message.answer(
             "⚠️ <b>صيغة الاسم غير صحيحة</b>\n"
-            "استخدم أحرفاً إنجليزية صغيرة وأرقاماً و <code>.</code> أو <code>_</code> أو <code>-</code> بطول 3 إلى 20 حرفاً.",
+            "أرسل الآن اسماً صحيحاً (أحرف إنجليزية صغيرة وأرقام و <code>.</code> أو <code>_</code> أو <code>-</code> من 3 إلى 20 حرفاً):",
             reply_markup=back_home_keyboard("back_main"),
         )
         return
 
     wait_msg = await message.answer("✨ <i>جاري حجز وتجهيز بريدك المخصص...</i>")
     res = await provision_mailtm_account(message.from_user.id, custom_username=raw_name)
-    await state.clear()
 
     if not res.get("ok"):
+        # نُبقي الحالة نشطة لكي يرسل الاسم مباشرة فينشئ له البريد فوراً
         await wait_msg.edit_text(
-            f"😅 <b>تعذر إنشاء البريد المخصص</b>\n{res.get('error', '')}",
-            reply_markup=back_home_keyboard("create_custom_email"),
+            f"⚠️ <b>{res.get('error', 'أرسل اسماً آخر الآن')}</b>\n"
+            "✍️ أرسل الاسم الجديد الآن بدون ضغط أي زر:",
+            reply_markup=back_home_keyboard("back_main"),
         )
         return
 
+    await state.clear()
     entry = res["entry"]
     email = entry["email"]
     sent_card = await wait_msg.edit_text(
-        build_email_card_text(entry, status_note="🟢 تم حجز اسمك — مراقبة تلقائية مفعّلة"),
+        build_email_card_text(entry, status_note=res.get("note", "🟢 تم حجز اسمك — مراقبة تلقائية مفعّلة")),
         reply_markup=inside_email_keyboard(email),
     )
     start_live_timer(message.from_user.id, email, sent_card.chat.id, sent_card.message_id)
@@ -1505,7 +1655,97 @@ async def cb_refresh_email(callback: types.CallbackQuery) -> None:
         start_live_timer(callback.from_user.id, email, callback.message.chat.id, callback.message.message_id)
 
 
-# --- لوحة تحكم الأدمن ---
+# --- لوحة تحكم الأدمن عبر زر الكيبورد السفلي ---
+def build_admin_dashboard_text() -> str:
+    store_badge = "🟢 المتجر مفتوح" if is_store_open() else "🔴 المتجر مغلق"
+    return (
+        "🎛️ <b>لوحة تحكم الأدمن — Shadow Mail</b>\n"
+        f"حالة المتجر: <b>{store_badge}</b>\n\n"
+        "اختر الإجراء المطلوب:"
+    )
+
+
+async def send_admin_dashboard(message: types.Message, edit: bool = False) -> None:
+    text = build_admin_dashboard_text()
+    markup = admin_panel_keyboard()
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=markup)
+            return
+        except Exception:
+            pass
+    await message.answer(text, reply_markup=markup)
+
+
+@dp.message(F.text.in_({"🎛️ لوحة تحكم الأدمن", "🙈 إخفاء لوحة التحكم"}))
+async def handle_admin_keyboard_toggle(message: types.Message, state: FSMContext) -> None:
+    if not message.from_user or not is_admin(message.from_user.id):
+        await enforce_subscription(message)
+        return
+
+    await state.clear()
+    txt = (message.text or "").strip()
+    if txt == "🙈 إخفاء لوحة التحكم":
+        await message.answer(
+            "🙈 <b>تم إخفاء لوحة تحكم الأدمن</b>\nاضغط زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإظهارها مجدداً.",
+            reply_markup=admin_toggle_keyboard(panel_visible=False),
+        )
+    else:
+        await message.answer(
+            "🎛️ <b>تم إظهار لوحة تحكم الأدمن</b>",
+            reply_markup=admin_toggle_keyboard(panel_visible=True),
+        )
+        await send_admin_dashboard(message, edit=False)
+
+
+@dp.callback_query(F.data == "admin_hide_panel")
+async def cb_admin_hide_panel(callback: types.CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+    await callback.answer("🙈 تم إخفاء اللوحة")
+    if callback.message:
+        stop_live_timer(callback.message.chat.id, callback.message.message_id)
+        await callback.message.edit_text(
+            "🙈 <b>تم إخفاء لوحة تحكم الأدمن</b>\nاضغط زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإظهارها عند الحاجة."
+        )
+        await callback.message.answer(
+            "⌨️ اضغط على زر التحكم السفلي لفتح اللوحة مجدداً:",
+            reply_markup=admin_toggle_keyboard(panel_visible=False),
+        )
+
+
+@dp.callback_query(F.data == "admin_toggle_store")
+async def cb_admin_toggle_store(callback: types.CallbackQuery) -> None:
+    if not callback.from_user or not is_admin(callback.from_user.id):
+        await callback.answer("⛔ خاص بالأدمن فقط.", show_alert=True)
+        return
+
+    currently_open = is_store_open()
+    new_open_state = not currently_open
+    set_store_open(new_open_state)
+
+    if not new_open_state:
+        await callback.answer("🔴 تم إغلاق المتجر وإرسال إشعار الصيانة للمستخدمين.", show_alert=True)
+        recipients = [uid for uid in get_known_users() if not is_admin(uid) and not is_user_banned(uid)]
+        for uid in recipients:
+            try:
+                await bot.send_message(
+                    chat_id=uid,
+                    text=build_maintenance_message(),
+                    reply_markup=ReplyKeyboardRemove(),
+                )
+                await asyncio.sleep(0.05)
+            except Exception:
+                pass
+    else:
+        await callback.answer("🟢 تم فتح المتجر وعاد للعمل بشكل طبيعي.", show_alert=True)
+
+    if callback.message:
+        await send_admin_dashboard(callback.message, edit=True)
+
+
 @dp.callback_query(F.data == "admin_panel")
 async def cb_admin_panel(callback: types.CallbackQuery, state: FSMContext) -> None:
     await state.clear()
@@ -1515,11 +1755,7 @@ async def cb_admin_panel(callback: types.CallbackQuery, state: FSMContext) -> No
     await callback.answer("🎛️ لوحة تحكم الأدمن")
     if callback.message:
         stop_live_timer(callback.message.chat.id, callback.message.message_id)
-        await callback.message.edit_text(
-            "🎛️ <b>لوحة تحكم الأدمن — Shadow Mail</b>\n\n"
-            "اختر الإجراء المطلوب:",
-            reply_markup=admin_panel_keyboard(),
-        )
+        await send_admin_dashboard(callback.message, edit=True)
 
 
 @dp.callback_query(F.data == "admin_stats")
@@ -1529,8 +1765,10 @@ async def cb_admin_stats(callback: types.CallbackQuery) -> None:
         return
     await callback.answer("📈 جاري فحص الإحصائيات...")
     mailtm_status = await check_mailtm_health()
+    store_status = "🟢 مفتوح" if is_store_open() else "🔴 مغلق"
     text = (
         "📈 <b>إحصائيات Shadow Mail</b>\n\n"
+        f"• حالة المتجر: <b>{store_status}</b>\n"
         f"• المستخدمون المسجلون: <b>{len(get_known_users())}</b>\n"
         f"• البريدات النشطة حالياً: <b>{count_active_emails_db()}</b>\n"
         f"• المحظورون: <b>{len(get_banned_users())}</b>\n"
@@ -1539,7 +1777,7 @@ async def cb_admin_stats(callback: types.CallbackQuery) -> None:
         f"• فرق التوقيت: <code>{TIMEZONE_OFFSET_HOURS:+.1f}h</code>"
     )
     if callback.message:
-        await callback.message.edit_text(text, reply_markup=back_home_keyboard("admin_panel"))
+        await callback.message.edit_text(text, reply_markup=admin_back_keyboard("admin_panel"))
 
 
 @dp.callback_query(F.data == "admin_post_channel")
@@ -1557,7 +1795,7 @@ async def cb_admin_post_channel(callback: types.CallbackQuery, state: FSMContext
         await callback.message.edit_text(
             "📣 <b>إرسال منشور إلى القناة</b>\n\n"
             "أرسل الآن <b>نص المنشور</b> أو <b>صورة مع تعليق</b> ليتم تجهيزها للنشر في القناة:",
-            reply_markup=back_home_keyboard("admin_panel"),
+            reply_markup=admin_back_keyboard("admin_panel"),
         )
 
 
@@ -1589,7 +1827,7 @@ async def handle_admin_channel_content(message: types.Message, state: FSMContext
         "🔗 <b>إضافة زر رابط أسفل المنشور (اختياري)</b>\n\n"
         "أرسل الزر بالصيغة التالية: <code>نص الزر | https://example.com</code>\n"
         "أو أرسل كلمة <code>تخطي</code> للنشر بدون زر إضافي.",
-        reply_markup=back_home_keyboard("admin_panel"),
+        reply_markup=admin_back_keyboard("admin_panel"),
     )
 
 
@@ -1659,7 +1897,7 @@ async def cb_admin_broadcast(callback: types.CallbackQuery, state: FSMContext) -
         await callback.message.edit_text(
             "📡 <b>إذاعة لجميع المستخدمين</b>\n\n"
             "أرسل الآن نص الرسالة التي تريد بثها لجميع المستخدمين المسجلين:",
-            reply_markup=back_home_keyboard("admin_panel"),
+            reply_markup=admin_back_keyboard("admin_panel"),
         )
 
 
@@ -1706,7 +1944,7 @@ async def cb_admin_dm_user(callback: types.CallbackQuery, state: FSMContext) -> 
         await callback.message.edit_text(
             "✉️ <b>إرسال رسالة مباشرة لمستخدم</b>\n\n"
             "أرسل الآن رقم <code>User ID</code> الخاص بالمستخدم المستهدف:",
-            reply_markup=back_home_keyboard("admin_panel"),
+            reply_markup=admin_back_keyboard("admin_panel"),
         )
 
 
@@ -1723,7 +1961,7 @@ async def handle_admin_dm_target(message: types.Message, state: FSMContext) -> N
     await state.set_state(AdminStates.waiting_for_dm_text)
     await message.answer(
         f"✍️ اكتب الآن الرسالة التي تريد إرسالها إلى المستخدم <code>{raw_id}</code>:",
-        reply_markup=back_home_keyboard("admin_panel"),
+        reply_markup=admin_back_keyboard("admin_panel"),
     )
 
 
@@ -1773,7 +2011,7 @@ async def cb_admin_bans(callback: types.CallbackQuery, state: FSMContext) -> Non
             f"• عدد المحظورين: <b>{len(banned)}</b>\n"
             f"• القائمة: {banned_str}\n\n"
             "أرسل رقم <code>User ID</code> لفك الحظر عنه فوراً:",
-            reply_markup=back_home_keyboard("admin_panel"),
+            reply_markup=admin_back_keyboard("admin_panel"),
         )
 
 
@@ -1804,6 +2042,12 @@ async def guard_any_callback(callback: types.CallbackQuery) -> None:
 
 @dp.message()
 async def guard_any_message(message: types.Message) -> None:
+    if message.from_user and is_admin(message.from_user.id):
+        await message.answer(
+            "🎛️ استخدم زر <b>🎛️ لوحة تحكم الأدمن</b> بجانب خانة النص لإدارة البوت.",
+            reply_markup=admin_toggle_keyboard(panel_visible=False),
+        )
+        return
     await enforce_subscription(message)
 
 
