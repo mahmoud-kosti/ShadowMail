@@ -12,23 +12,25 @@ from aiogram.enums import ParseMode
 from aiogram.client.default import DefaultBotProperties
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
-# --- الإعدادات الأساسية (بتتسحب من Render) ---
+# --- الإعدادات الأساسية ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL")
-CHANNEL_ID = os.getenv("CHANNEL_ID") # مثال: @MyChannel
+CHANNEL_ID = os.getenv("CHANNEL_ID")
 
-# إعداد البوت
+# التأكد من عدم وجود شرطة مائلة في نهاية الرابط (مهم جداً)
+if RENDER_EXTERNAL_URL and RENDER_EXTERNAL_URL.endswith("/"):
+    RENDER_EXTERNAL_URL = RENDER_EXTERNAL_URL[:-1]
+
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
-
-# قاعدة بيانات مؤقتة (في الذاكرة) لحفظ إيميلات المستخدمين
 user_data = {}
 
-# --- دالة التحقق من الاشتراك في القناة ---
+# --- دالة التحقق من الاشتراك ---
 async def is_subscribed(user_id: int) -> bool:
     if not CHANNEL_ID:
-        return True # لو مفيش قناة محددة، خليه يعدي
+        return True
     try:
+        # استخدمنا CHANNEL_ID هنا
         member = await bot.get_chat_member(chat_id=CHANNEL_ID, user_id=user_id)
         return member.status in ["creator", "administrator", "member"]
     except Exception as e:
@@ -48,7 +50,7 @@ async def start_command(message: types.Message):
     )
     
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📢 انضم إلى القناة", url="https://t.me/YourChannelLink")], # غير الرابط هنا
+        [InlineKeyboardButton(text="📢 انضم إلى القناة", url="https://t.me/ShadowMail_Channel")], # غير الرابط لو مختلف
         [InlineKeyboardButton(text="✅ تحقق من الاشتراك", callback_data="check_sub")]
     ])
     await message.answer(welcome_text, reply_markup=keyboard)
@@ -71,12 +73,10 @@ async def check_sub_callback(callback: types.CallbackQuery):
 # --- دالة إنشاء إيميل (Mail.tm API) ---
 async def create_temp_email():
     async with aiohttp.ClientSession() as session:
-        # 1. جلب الدومينات المتاحة
         async with session.get("https://api.mail.tm/domains") as resp:
             domains = await resp.json()
             domain = domains['hydra:member'][0]['domain']
 
-        # 2. إنشاء حساب عشوائي
         username = ''.join(random.choices(string.ascii_lowercase + string.digits, k=10))
         email = f"{username}@{domain}"
         password = "ShadowMailPassword123"
@@ -86,7 +86,6 @@ async def create_temp_email():
             if resp.status not in [200, 201]:
                 return None, None, None
 
-        # 3. تسجيل الدخول للحصول على التوكن
         async with session.post("https://api.mail.tm/token", json=payload) as resp:
             token_data = await resp.json()
             token = token_data['token']
@@ -140,7 +139,6 @@ async def check_inbox_callback(callback: types.CallbackQuery):
     if messages['hydra:totalItems'] == 0:
         return await callback.answer("📭 صندوق الوارد فارغ.. انتظر وصول أي رسالة!", show_alert=True)
         
-    # عرض آخر رسالة
     latest_msg = messages['hydra:member'][0]
     msg_id = latest_msg['id']
     
@@ -169,27 +167,24 @@ async def check_inbox_callback(callback: types.CallbackQuery):
     await callback.message.answer(inbox_text, reply_markup=back_keyboard)
     await callback.answer("✅ تم جلب أحدث رسالة!")
 
-# --- إعدادات سيرفر الويب (لـ Render و UptimeRobot) ---
-async def on_startup(bot: Bot):
-    webhook_url = f"{RENDER_EXTERNAL_URL}/webhook"
-    await bot.set_webhook(webhook_url, drop_pending_updates=True)
-    logging.info(f"Webhook set to {webhook_url}")
-
+# --- سيرفر الويب (لـ Render) ---
 async def handle_ping(request):
     return web.Response(text="Shadow Mail Bot is Running!")
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    
     app = web.Application()
     
     # مسار لـ UptimeRobot
     app.router.add_get("/", handle_ping)
     
-    # ربط البوت بالـ Webhook
+    # إعداد الـ Webhook بشكل صحيح
+    webhook_path = "/webhook"
     webhook_requests_handler = SimpleRequestHandler(dispatcher=dp, bot=bot)
-    webhook_requests_handler.register(app, path="/webhook")
-    setup_application(app, dp, bot=bot)
+    webhook_requests_handler.register(app, path=webhook_path)
+    
+    # هذه الدالة تقوم بتسجيل الـ Webhook تلقائياً عند بدء التشغيل
+    setup_application(app, dp, bot=bot, webhook_path=webhook_path, base_url=RENDER_EXTERNAL_URL)
     
     port = int(os.getenv("PORT", 8080))
     web.run_app(app, host="0.0.0.0", port=port)
