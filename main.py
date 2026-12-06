@@ -934,6 +934,17 @@ def build_reopened_message() -> str:
     )
 
 
+def build_unbanned_user_message() -> str:
+    return (
+        "✅ <b>تم فك الحظر عن حسابك في بوت Shadow Mail</b>\n"
+        "────────────────────────\n"
+        "⚠️ <b>تنبيه هام من الإدارة:</b>\n"
+        "لقد تم إتاحة استخدام البوت لك مجدداً، ولكن نرجو الالتزام بالبقاء مشتركاً في قناة البوت.\n"
+        "في حال مغادرة القناة وتكرار المحاولة مرة أخرى، سيتم <b>حظرك حظراً نهائياً</b> ولن يتم فك الحظر مجدداً.\n\n"
+        "اضغط على زر <b>🚀 /start</b> للبدء من جديد."
+    )
+
+
 def build_not_joined_message(user_id: int, is_reentry_after_leave: bool = False) -> str:
     strikes = channel_strikes.get(user_id, 0)
     remaining = max(0, MAX_CHANNEL_STRIKES - strikes)
@@ -2567,8 +2578,25 @@ async def handle_admin_unban_id(message: types.Message, state: FSMContext) -> No
     unban_user_db(uid)
     channel_strikes.pop(uid, None)
     await state.clear()
+
+    notified_user = False
+    try:
+        await bot.send_message(
+            chat_id=uid,
+            text=build_unbanned_user_message(),
+            reply_markup=bot_reopened_keyboard(),
+        )
+        notified_user = True
+    except Exception as e:
+        logging.warning(f"Could not notify unbanned user {uid}: {e}")
+
+    notify_status = (
+        "تم إرسال إشعار فك الحظر والتحذير مع زر <code>/start</code> إلى المستخدم."
+        if notified_user
+        else "تم فك الحظر في قاعدة البيانات، لكن تعذر إرسال الرسالة الخاصة للمستخدم (ربما حظر البوت)."
+    )
     await message.answer(
-        f"✅ تم فك الحظر عن المستخدم <code>{uid}</code> بنجاح.",
+        f"✅ <b>تم فك الحظر عن المستخدم <code>{uid}</code> بنجاح.</b>\n• {notify_status}",
         reply_markup=admin_panel_keyboard(),
     )
 
